@@ -939,6 +939,27 @@ export default function SatieInfinity() {
 
   const T = () => (typeof Tone.getTransport === "function" ? Tone.getTransport() : Tone.Transport);
   const DEST = () => (typeof Tone.getDestination === "function" ? Tone.getDestination() : Tone.Destination);
+  const CTX = () => (typeof Tone.getContext === "function" ? Tone.getContext() : Tone.context);
+
+  /* 描画に使う時刻。
+     Transport.seconds は内部で now() ＝ currentTime + lookAhead（既定0.1秒）を使うので、
+     そのまま描くと常に0.1秒先の状態が映り、音より画が先に動く。
+     いま音として作られている時刻＝ immediate() を基準にする。
+       ・録画は master の出口を録るので、その時刻がそのまま合う
+       ・画面はスピーカーまでの遅れ（outputLatency）ぶん、さらに戻す */
+  const audioNow = useCallback((forRecording) => {
+    try {
+      const ctx = CTX(), t = T();
+      let at = ctx.immediate();
+      if (!forRecording) {
+        const raw = ctx.rawContext || ctx;
+        at -= (raw.outputLatency || raw.baseLatency || 0);
+      }
+      return t.getSecondsAtTime(Math.max(0, at));
+    } catch (e) {
+      return T().seconds;                       /* 取れない環境では従来どおり */
+    }
+  }, []);
 
   /* 書体 */
   useEffect(() => {
@@ -1670,8 +1691,10 @@ export default function SatieInfinity() {
   /* 描画ループ */
   const draw = useCallback(() => {
     rafRef.current = requestAnimationFrame(draw);
-    const now = T().seconds;
-    recRef.current = recRef.current.filter((n) => n.t > now - 15);
+    /* 画面はスピーカーで聞こえている時刻、録画は録り口の時刻。基準が違う */
+    const now = audioNow(false);
+    const recNow = recordingRef.current ? audioNow(true) : now;
+    recRef.current = recRef.current.filter((n) => n.t > Math.min(now, recNow) - 15);
     syncInfo(now);
     const cv = canvasRef.current;
     if (cv) {
@@ -1679,8 +1702,8 @@ export default function SatieInfinity() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       paintPanel(ctx, cv.width / dpr, now, { band: BAND_H, lane: LANE_H, kb: KB_H });
     }
-    if (recordingRef.current) paintVideo(now);
-  }, [paintPanel, paintVideo, syncInfo]);
+    if (recordingRef.current) paintVideo(recNow);
+  }, [paintPanel, paintVideo, syncInfo, audioNow]);
 
   /* 起動・停止 */
   const start = async () => {
@@ -1791,7 +1814,7 @@ export default function SatieInfinity() {
       const sd = raw.createMediaStreamDestination();
       masterRef.current.connect(sd);
       recordingRef.current = true;
-      paintVideo(T().seconds);                 /* 1フレーム目を白紙にしない */
+      paintVideo(audioNow(true));                 /* 1フレーム目を白紙にしない */
       const cs = recCanvasRef.current.captureStream(30);
       const ms = new MediaStream([...cs.getVideoTracks(), ...sd.stream.getAudioTracks()]);
       const f = recFormat || { ext: "webm", type: "video/webm" };
