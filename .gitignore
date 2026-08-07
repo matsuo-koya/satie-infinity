@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.vite/
+
+# Claude Code のローカル設定
+.claude/settings.local.json

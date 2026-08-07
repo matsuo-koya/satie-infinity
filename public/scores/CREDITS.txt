@@ -1,0 +1,19 @@
+エリック・サティ（1866–1925）《3つのジムノペディ》
+gymnopedie_1.mid / gymnopedie_2.mid / gymnopedie_3.mid
+
+楽曲そのもの: パブリックドメイン（作曲者1925年没。日本・EU・米国いずれも保護期間満了）
+
+このMIDIデータ: The Mutopia Project より取得
+  https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=37  (No.1)
+  https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=38  (No.2)
+  https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=39  (No.3)
+  浄書: Evin Robertson 氏（LilyPond）
+  ライセンス: Copyright: Public Domain（Creative Commons No Rights Reserved）
+  → 表示義務・継承義務なし。上の記載は謝意によるもの。
+
+参考: Mutopia には Gnossienne 第1–3番などもあるが、そちらは
+CC BY-SA 4.0（表示・継承が必要）なので同梱していない。
+自分で入れる場合はライセンス表示を添えること。
+
+再取得:
+  curl -O https://www.mutopiaproject.org/ftp/SatieE/gymnopedie_1/gymnopedie_1.mid
