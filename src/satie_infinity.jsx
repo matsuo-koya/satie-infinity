@@ -929,6 +929,7 @@ export default function SatieInfinity() {
   const [info, setInfo] = useState({ key: "—", scale: "—", chord: "—", note: "", eng: "—", vex: 0 });
   const [score, setScore] = useState(0);
   const [recording, setRecording] = useState(false);
+  const [recWait, setRecWait] = useState(0);   /* 譜面が埋まるまでの残り秒 */
   const [recFormat] = useState(pickRecFormat);
   const [notation, setNotation] = useState("staff");
   const [scoreOn, setScoreOn] = useState(null);
@@ -945,6 +946,7 @@ export default function SatieInfinity() {
   blindRef.current = blind;
   const canvasRef = useRef(null), rafRef = useRef(0), mrRef = useRef(null), chunksRef = useRef([]);
   const recCanvasRef = useRef(null), recordingRef = useRef(false);
+  const waitRef = useRef(false), startAtRef = useRef(0);   /* 演奏を始めた時刻 */
   const notationRef = useRef(notation);
   notationRef.current = notation;
   const syncRef = useRef(0);
@@ -1746,10 +1748,12 @@ export default function SatieInfinity() {
     t.scheduleRepeat(() => tick(), 0.25, 0);
     t.scheduleRepeat(() => evaluate(), 2.5, 2);
     t.start();
+    startAtRef.current = 0;                   /* この時刻から譜面が育ち始める */
     setDir(newDirection());
     setRunning(true);
   };
   const stop = () => {
+    waitRef.current = false; setRecWait(0);
     const t = T(); t.cancel(); t.stop();
     try { sampRef.current && sampRef.current.releaseAll && sampRef.current.releaseAll(); } catch (e) {}
     setRunning(false);
@@ -1833,10 +1837,27 @@ export default function SatieInfinity() {
     download(midiFile(midiRef.current.map((n) => ({ ...n, t: n.t - t0 }))), "satie-infinity.mid", "audio/midi");
   };
   const toggleRec = async () => {
+    if (waitRef.current) {                        /* 待っている最中なら取りやめ */
+      waitRef.current = false; setRecWait(0); return;
+    }
     if (recording) { try { mrRef.current && mrRef.current.stop(); } catch (e) {} return; }
     try {
       /* 書体が来ていないと1フレーム目が代替書体で写る */
       if (document.fonts && document.fonts.ready) { try { await document.fonts.ready; } catch (e) {} }
+
+      /* 赤線の左は「すでに鳴った過去」なので、始めた直後は空のまま。
+         埋まるまで待ってから録り始める（先頭が白紙の動画にならないように） */
+      waitRef.current = true;
+      const need = WIN * NOW_X;
+      for (;;) {
+        const played = T().seconds - startAtRef.current;
+        const left = need - played;
+        if (!waitRef.current) { setRecWait(0); return; }   /* 取りやめ */
+        if (left <= 0) break;
+        setRecWait(Math.ceil(left));
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      waitRef.current = false; setRecWait(0);
       const raw = Tone.getContext().rawContext;
       const sd = raw.createMediaStreamDestination();
       masterRef.current.connect(sd);
@@ -2007,8 +2028,11 @@ export default function SatieInfinity() {
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
               <button style={S.btn(false)} onClick={exportMidi}>MIDI保存</button>
-              <button style={S.btn(recording)} onClick={toggleRec}>
-                {recording ? "録画を止める" : `録画（${recFormat ? recFormat.label : "非対応"}）`}
+              <button style={S.btn(recording || recWait > 0)} onClick={toggleRec}
+                title={recWait > 0 ? "譜面が埋まるのを待っています。押すと取りやめ" : ""}>
+                {recording ? "録画を止める"
+                  : recWait > 0 ? `録画まで あと${recWait}秒`
+                  : `録画（${recFormat ? recFormat.label : "非対応"}）`}
               </button>
               <button style={S.btn(false)} onClick={sunoPrompt}>Suno文をコピー</button>
             </div>
