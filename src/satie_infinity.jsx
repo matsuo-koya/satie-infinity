@@ -893,6 +893,26 @@ const fitFont = (ctx, text, maxW, family, maxPx, minPx) => {
   ctx.font = `${minPx}px ${family}`;
 };
 
+/* 小見出しの字面。Slider から使うのでコンポーネントの外に置く */
+const LAB = { fontFamily: "Cousine, monospace", fontSize: 9.5, letterSpacing: "0.22em",
+  textTransform: "uppercase", color: C.mute };
+
+/* つまみ。コンポーネントの中で定義すると、再描画のたびに型が変わって
+   Reactが input を作り直してしまい、掴んでいる最中の操作が落ちる */
+function Slider({ label, val, set, min, max, step, fmt }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
+        <span style={LAB}>{label}</span>
+        <span style={{ ...LAB, color: C.gold }}>{fmt ? fmt(val) : val}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={val}
+        onChange={(e) => set(parseFloat(e.target.value))}
+        style={{ width: "100%", accentColor: C.gold }} />
+    </div>
+  );
+}
+
 export default function SatieInfinity() {
   const [running, setRunning] = useState(false);
   const [ready, setReady] = useState(false);
@@ -902,6 +922,9 @@ export default function SatieInfinity() {
   const [tempo, setTempo] = useState(62);
   const [rubato, setRubato] = useState(0.85);
   const [oddity, setOddity] = useState(0.6);
+  /* 映像を何ミリ秒遅らせるか。音と画の合い方は再生環境と人の知覚で変わるので、
+     目で合わせられるようにしてある。正の値で映像が遅れる */
+  const [syncMs, setSyncMs] = useState(0);
   const [dir, setDir] = useState({ fr: "", ja: "" });
   const [info, setInfo] = useState({ key: "—", scale: "—", chord: "—", note: "", eng: "—", vex: 0 });
   const [score, setScore] = useState(0);
@@ -924,6 +947,8 @@ export default function SatieInfinity() {
   const recCanvasRef = useRef(null), recordingRef = useRef(false);
   const notationRef = useRef(notation);
   notationRef.current = notation;
+  const syncRef = useRef(0);
+  syncRef.current = syncMs;
   const cfg = useRef({ tempo, rubato, oddity, engine, autoMode });
   cfg.current = { tempo, rubato, oddity, engine, autoMode };
   /* 描画ループはRAF側にいるので、表示中の値をrefに写して渡す */
@@ -1691,9 +1716,11 @@ export default function SatieInfinity() {
   /* 描画ループ */
   const draw = useCallback(() => {
     rafRef.current = requestAnimationFrame(draw);
-    /* 画面はスピーカーで聞こえている時刻、録画は録り口の時刻。基準が違う */
-    const now = audioNow(false);
-    const recNow = recordingRef.current ? audioNow(true) : now;
+    /* 画面はスピーカーで聞こえている時刻、録画は録り口の時刻。基準が違う。
+       そこから、目で合わせた分だけ映像を遅らせる（過去の状態を描く） */
+    const trim = syncRef.current / 1000;
+    const now = audioNow(false) - trim;
+    const recNow = (recordingRef.current ? audioNow(true) : audioNow(false)) - trim;
     recRef.current = recRef.current.filter((n) => n.t > Math.min(now, recNow) - 15);
     syncInfo(now);
     const cv = canvasRef.current;
@@ -1859,17 +1886,6 @@ export default function SatieInfinity() {
       letterSpacing: "0.2em", cursor: "pointer", fontFamily: "'Cormorant Garamond', serif", borderRadius: 1 },
     card: { border: "1px solid rgba(184,147,74,0.22)", padding: "14px 16px", background: "rgba(255,255,255,0.02)" },
   };
-  const Slider = ({ label, val, set, min, max, step, fmt }) => (
-    <div style={{ marginBottom: 12 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
-        <span style={S.lab}>{label}</span>
-        <span style={{ ...S.lab, color: C.gold }}>{fmt ? fmt(val) : val}</span>
-      </div>
-      <input type="range" min={min} max={max} step={step} value={val}
-        onChange={(e) => set(parseFloat(e.target.value))}
-        style={{ width: "100%", accentColor: C.gold }} />
-    </div>
-  );
 
   return (
     <div style={S.wrap}>
@@ -1982,6 +1998,13 @@ export default function SatieInfinity() {
             <Slider label="速度" val={tempo} set={setTempo} min={34} max={104} step={1} fmt={(v) => v + " BPM"} />
             <Slider label="ルバート" val={rubato} set={setRubato} min={0} max={1.6} step={0.05} fmt={(v) => v.toFixed(2)} />
             <Slider label="奇矯度" val={oddity} set={setOddity} min={0} max={1.5} step={0.05} fmt={(v) => v.toFixed(2)} />
+            <Slider label="映像の同期" val={syncMs} set={setSyncMs} min={-250} max={250} step={10}
+              fmt={(v) => (v > 0 ? `映像を${v}ms遅らせる` : v < 0 ? `映像を${-v}ms早める` : "ずらさない")} />
+            <div style={{ ...S.lab, marginTop: -6, marginBottom: 10, textTransform: "none",
+              letterSpacing: "0.06em", lineHeight: 1.7 }}>
+              音符が赤線を通る瞬間と音が合うように。音のほうが早く聞こえるなら左（早める）へ。
+              画面と録画の両方に効く
+            </div>
             <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
               <button style={S.btn(false)} onClick={exportMidi}>MIDI保存</button>
               <button style={S.btn(recording)} onClick={toggleRec}>
