@@ -101,7 +101,7 @@ export const accFor = (step, alt, sg) =>
   (alt === (sg.sigMap[((step % 7) + 7) % 7] || 0) ? null : alt);
 
 /* ─── 旋法 ─── */
-const SCALES = {
+export const SCALES = {
   ionian: [0, 2, 4, 5, 7, 9, 11],
   dorian: [0, 2, 3, 5, 7, 9, 10],
   phrygian: [0, 1, 3, 5, 7, 8, 10],
@@ -145,44 +145,171 @@ const nextDeg = (d) => d + wpick(MOVES).d;
 const LEG = 1.04;                     /* 次の発音を少し越える長さ */
 const MEL_HI = 84;                    /* 旋律の上限。実譜はここを越えない */
 
+/* ─── 偏差機関 ───────────────────────────────
+   反復は聴き手の予測を固める。固まった予測の上でだけ、微小なズレが
+   偏差として際立つ。慣れが飽和したら偏差を入れ、驚きが過大なら
+   反復へ戻して予測を建て直す。
+   matsuo-koya/deviation-infinity の構造を、サティの語彙に移したもの。
+
+   サティは反復の作曲家（ヴェクサシオン840回、ジムノペディは同じ発想の3変奏）
+   なので、毎回作り直すより、主題を保って少しずつ動かすほうが原理的に近い。 */
+
+/* 旋律の地盤。偏差が何をしてもここは必ず戻す。
+   地盤が動くと一貫性を測る基準そのものが消え、偏差が偏差として聴こえない */
+function anchorMotif(mo, beats) {
+  /* 総音価はフレーズ長に合わせる。ここがずれると小節線が動く */
+  const sum = mo.dur.reduce((a, b) => a + b, 0);
+  if (Math.abs(sum - beats) > 0.01) {
+    const k = mo.dur.length - 1;
+    mo.dur[k] = clamp(mo.dur[k] + (beats - sum), 0.5, beats);
+  }
+  mo.deg[0] = Math.round(mo.deg[0] / 2) * 2;   /* 頭は和音の音に置く */
+  return mo;
+}
+
+/* 偏差の語彙。重みつき */
+const MOTIF_OPS = [
+  { w: 3.2, fn: (mo) => {
+      const i = 1 + Math.floor(Math.random() * (mo.deg.length - 1));
+      mo.deg[i] += pick([1, -1, 1, -1, 2, -2]);
+      return `${i + 1}番目の音を動かす`; } },
+  { w: 2.2, fn: (mo) => {
+      if (mo.dur.length < 2) return null;
+      const i = Math.floor(Math.random() * mo.dur.length);
+      let j = Math.floor(Math.random() * mo.dur.length);
+      if (i === j) j = (j + 1) % mo.dur.length;
+      const t = mo.dur[i]; mo.dur[i] = mo.dur[j]; mo.dur[j] = t;
+      return `${i + 1}番目と${j + 1}番目の音価を入れ替える`; } },
+  { w: 1.8, fn: (mo) => {
+      const n = 2 + Math.floor(Math.random() * 2);
+      const a = Math.floor(Math.random() * Math.max(1, mo.deg.length - n));
+      const d = pick([1, -1, 2, -2]);
+      for (let i = a; i < Math.min(mo.deg.length, a + n); i++) mo.deg[i] += d;
+      return `${a + 1}番目からの${n}音を${d > 0 ? "上" : "下"}へ`; } },
+  { w: 1.4, fn: (mo) => {
+      const a = Math.floor(Math.random() * Math.max(1, mo.deg.length - 3));
+      const seg = mo.deg.slice(a, a + 3);
+      if (seg.length < 2) return null;
+      const p0 = seg[0];
+      seg.forEach((v, i) => (mo.deg[a + i] = p0 - (v - p0)));
+      return `${a + 1}番目からの${seg.length}音を反行`; } },
+  { w: 1.2, fn: (mo) => {
+      const i = Math.floor(Math.random() * mo.deg.length);
+      mo.orn[i] = mo.orn[i] ? 0 : 1;
+      return `${i + 1}番目の装飾を${mo.orn[i] ? "足す" : "取る"}`; } },
+  { w: 1.0, fn: (mo) => {
+      const i = Math.floor(Math.random() * mo.deg.length);
+      mo.rest[i] = mo.rest[i] ? 0 : 1;
+      if (mo.rest.every((r) => r)) mo.rest[0] = 0;    /* 全部休符にはしない */
+      return `${i + 1}番目を${mo.rest[i] ? "休符に" : "鳴らす"}`; } },
+  { w: 0.7, fn: (mo) => {
+      const d = pick([2, -2]);
+      for (let i = 0; i < mo.deg.length; i++) mo.deg[i] += d;
+      return `主題全体を3度${d > 0 ? "上" : "下"}へ`; } },
+];
+
+/* 慣れ ＝ 変わらずに繰り返された回数から。反復が予測を固める。
+   原典（EDM）は1小節≒2秒だが、ここは1フレーズ≒10秒。同じ時定数だと
+   偏差の間隔が90秒を超えて静止画になるので、尺度を合わせて縮める */
+const familiarityOf = (age) => 1 - Math.exp(-age / 2);
+
+/* 制御。慣れが飽和したら偏差を入れ、驚きが過大なら反復へ戻す */
+function stepDeviation(mem, beats, appetite) {
+  const mo = mem.motif;
+  mem.fam = familiarityOf(mem.age);
+  if (mem.freeze > 0) { mem.freeze--; mem.age++; mem.last = `反復して予測を建て直す（あと${mem.freeze}）`; return; }
+  let n = 0;
+  const p = clamp((mem.fam - 0.35) * 2.0, 0, 1) * 0.7 * appetite;
+  if (Math.random() < p) n = 1;
+  if (mem.fam > 0.9 && Math.random() < 0.45 * appetite) n++;
+  if (!n) { mem.age++; mem.last = "反復"; return; }
+  const before = mo.deg.slice(), bdur = mo.dur.slice();
+  const done = [];
+  for (let k = 0; k < n; k++) {
+    const op = wpick(MOTIF_OPS);
+    const r = op.fn(mo);
+    if (r) done.push(r);
+  }
+  anchorMotif(mo, beats);
+  /* 驚き ＝ 実際に変わった割合 */
+  let ch = 0;
+  mo.deg.forEach((v, i) => { if (v !== before[i] || mo.dur[i] !== bdur[i]) ch++; });
+  mem.surprise = ch / mo.deg.length;
+  mem.devCount += done.length;
+  mem.age = 0;
+  mem.last = done.join(" / ") || "反復";
+  if (mem.surprise > 0.45) mem.freeze = 1 + Math.floor(Math.random() * 3);
+}
+
 /* ─── 旋律生成（共通） ─── */
-function makeMelody({ sc, root, beats, beat, startDeg, durPool, reg, orn, rest, vel }) {
-  const notes = [];
-  let t = 0, deg = startDeg;
+/* 主題を1つ立てる。以後はこれを保って偏差だけを入れていく */
+export function newMotif({ beats, durPool, startDeg, orn }) {
+  const deg = [], dur = [], orns = [], rest = [];
+  let t = 0, d0 = startDeg;
   let target = startDeg + pick([-5, -4, -3, -2, 2, 3, 4, 5]);
   let guard = 0;
   while (t < beats - 0.01 && guard++ < 64) {
     let d = pick(durPool);
     if (t + d > beats) d = beats - t;
     if (d < 0.45) break;
-    const dir = Math.sign(target - deg) || pick([1, -1]);
-    deg += dir * (Math.random() < 0.74 ? 1 : pick([2, 3, 4]));
-    if (Math.abs(target - deg) <= 1 && Math.random() < 0.45)
-      target = deg + pick([-5, -4, -3, 3, 4, 5]);
+    const dir = Math.sign(target - d0) || pick([1, -1]);
+    d0 += dir * (Math.random() < 0.74 ? 1 : pick([2, 3, 4]));
+    if (Math.abs(target - d0) <= 1 && Math.random() < 0.45)
+      target = d0 + pick([-5, -4, -3, 3, 4, 5]);
+    deg.push(d0); dur.push(d);
+    orns.push(Math.random() < orn ? 1 : 0);
+    rest.push(0);
+    t += d;
+  }
+  if (!deg.length) { deg.push(startDeg); dur.push(beats); orns.push(0); rest.push(0); }
+  return anchorMotif({ deg, dur, orn: orns, rest, beats }, beats);
+}
+
+/* 主題を音符に起こす。mem を渡すと偏差機関が働き、主題は保たれる */
+export function makeMelody({ sc, root, beats, beat, startDeg, durPool, reg, orn, rest, vel, mem, appetite }) {
+  let mo;
+  if (mem) {
+    if (!mem.motif || mem.motif.beats !== beats) {
+      mem.motif = newMotif({ beats, durPool, startDeg, orn });
+      mem.age = 0; mem.freeze = 0; mem.devCount = 0; mem.fam = 0; mem.surprise = 0;
+      mem.last = "主題を立てる";
+    } else stepDeviation(mem, beats, appetite == null ? 1 : appetite);
+    mo = mem.motif;
+  } else mo = newMotif({ beats, durPool, startDeg, orn });
+
+  const notes = [];
+  const hi = Math.min(reg[1], MEL_HI);
+  let t = 0, deg = 0;
+  for (let i = 0; i < mo.deg.length && t < beats - 0.01; i++) {
+    const d = Math.min(mo.dur[i], beats - t);
+    if (d < 0.2) break;
+    deg = mo.deg[i];
     let midi = sp(root, sc, deg);
-    const hi = Math.min(reg[1], MEL_HI);
     while (midi < reg[0]) { deg += sc.length; midi = sp(root, sc, deg); }
     while (midi > hi) { deg -= sc.length; midi = sp(root, sc, deg); }
-    if (Math.random() < rest) {
-      /* 休符。ただしサティは穴を空けるより音を保つので、
-         多くは直前の音を伸ばして埋める（実譜で切れる音が少ない理由） */
+    if (mo.rest[i] || (!mem && rest > 0 && Math.random() < rest)) {
+      /* 休符。サティは穴を空けるより音を保つので、多くは直前を伸ばす */
       const last = notes[notes.length - 1];
       if (last && Math.random() < 0.7) last.dur += d * beat;
       t += d; continue;
     }
-    if (orn > 0 && Math.random() < orn) {
-      notes.push({ off: (t - 0.09) * beat, midi: sp(root, sc, deg + pick([1, -1, 2])), dur: 0.1 * beat, vel: vel * 0.66, hand: "R" });
+    if (mo.orn[i]) {
+      notes.push({ off: (t - 0.09) * beat, midi: sp(root, sc, deg + pick([1, -1, 2])),
+        dur: 0.1 * beat, vel: vel * 0.66, hand: "R" });
       if (Math.random() < 0.4)
-        notes.push({ off: (t - 0.19) * beat, midi: sp(root, sc, deg + pick([-1, 1])), dur: 0.1 * beat, vel: vel * 0.6, hand: "R" });
+        notes.push({ off: (t - 0.19) * beat, midi: sp(root, sc, deg + pick([-1, 1])),
+          dur: 0.1 * beat, vel: vel * 0.6, hand: "R" });
     }
     notes.push({ off: t * beat, midi, dur: d * beat * LEG, vel: vel * rnd(0.86, 1.14), hand: "R" });
     t += d;
   }
-  /* 最後の音はフレーズの終わりまで保つ。ここを切ると継ぎ目ごとに穴が空く */
   const last = notes[notes.length - 1];
   if (last) last.dur = Math.max(last.dur, (beats * beat - last.off) * LEG);
   return { notes, endDeg: deg };
 }
+
+/* 様式ごとの主題の記憶 */
+const mem = (m, key) => (m.mem[key] = m.mem[key] || {});
 
 /* ─── 各様式エンジン ─── */
 function genGymnopedie(m) {
@@ -197,12 +324,13 @@ function genGymnopedie(m) {
       notes.push({ off: b * bar + beat + i * 0.009, midi: p, dur: (bar - beat) * LEG, vel: 0.23, hand: "L" }));
   }
   const mel = makeMelody({ sc, root, beats: bars * 3 - 1.5, beat, startDeg: m.melDeg,
-    durPool: [3, 2, 1, 1.5, 4, 6, 3, 2], reg: [62, 81], orn: 0.05, rest: 0.10, vel: 0.40 });
+    durPool: [3, 2, 1, 1.5, 4, 6, 3, 2], reg: [62, 81], orn: 0.05, rest: 0.10, vel: 0.40,
+    mem: mem(m, "gymnopedie"), appetite: m.appetite });
   mel.notes.forEach((n) => notes.push({ ...n, off: n.off + beat }));
   m.deg = m.gB; m.melDeg = mel.endDeg;
   m.chordLabel = ROMAN[((m.gA % 7) + 7) % 7] + "M7 ⇄ " + ROMAN[((m.gB % 7) + 7) % 7] + "M7";
   m.note = "低音—和音の2拍子的伴奏の上を、拍を跨いだ長い旋律が漂う。長7度が終止せずに置かれる。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar };
 }
 
 function genGnossienne(m) {
@@ -219,12 +347,13 @@ function genGnossienne(m) {
   }
   m.deg = degs[degs.length - 1];
   const mel = makeMelody({ sc, root, beats: bars * 4, beat, startDeg: m.melDeg,
-    durPool: [1, 0.5, 1.5, 2, 3, 0.75, 1], reg: [60, 81], orn: 0.34, rest: 0.13, vel: 0.42 });
+    durPool: [1, 0.5, 1.5, 2, 3, 0.75, 1], reg: [60, 81], orn: 0.34, rest: 0.13, vel: 0.42,
+    mem: mem(m, "gnossienne"), appetite: m.appetite });
   mel.notes.forEach((n) => notes.push(n));
   m.melDeg = mel.endDeg;
   m.chordLabel = degs.map((d) => ROMAN[((d % 7) + 7) % 7]).join(" → ");
   m.note = "小節線のない流儀。左手は8分の定型を刻み続け、右手が装飾音と気まぐれな伸縮で歌う。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar: 0 };   /* 原譜に小節線がない */
 }
 
 function genSarabande(m) {
@@ -248,7 +377,7 @@ function genSarabande(m) {
   }
   m.deg = deg; m.chordLabel = "9の和音の平行進行";
   m.note = "9の和音を解決させないまま平行に滑らせる。1887年の《サラバンド》が印象派を10年先取りした手つき。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar };
 }
 
 function genOgive(m) {
@@ -278,7 +407,7 @@ function genOgive(m) {
   m.ogiveStage = (m.ogiveStage + 1) % 4;
   m.chordLabel = ["単旋律", "和声づけ p", "オクターヴ重ね ff", "単旋律 ppp"][stage];
   m.note = "グレゴリオ聖歌をそのまま鍵盤に移し、同じ旋律を強弱と厚みだけ変えて4回並べる。展開部は存在しない。";
-  return { notes, length: t + rnd(1.4, 3.2) };
+  return { notes, length: t + rnd(1.4, 3.2), bar: 0 };   /* 聖歌なので小節線なし */
 }
 
 function genVexations(m) {
@@ -302,7 +431,7 @@ function genVexations(m) {
   if (m.vexStage % 4 === 0) m.vexCount++;
   m.chordLabel = ["主題（単声）", "和声づけ その1", "主題（単声）", "和声づけ その2"][stage];
   m.note = `同じ13音の主題と2つの和声づけを、ただ交互に。サティの指示は840回。現在 ${m.vexCount} / 840。`;
-  return { notes, length: m.vexTheme.length * unit + 0.9 };
+  return { notes, length: m.vexTheme.length * unit + 0.9, bar: 0 };   /* 原譜に小節線がない */
 }
 
 /* 音階上を3つ飛ばしで積むと、3度堆積ではなく4度堆積になる */
@@ -325,12 +454,13 @@ function genFilsDesEtoiles(m) {
   m.deg = deg;
   /* 和音だけでは4秒に1打の静止画になる。上に緩い旋律を通す */
   const mel = makeMelody({ sc, root, beats: bars * 2, beat, startDeg: m.melDeg,
-    durPool: [2, 1, 3, 1.5, 2, 4], reg: [67, 84], orn: 0, rest: 0.16, vel: 0.34 });
+    durPool: [2, 1, 3, 1.5, 2, 4], reg: [67, 84], orn: 0, rest: 0.16, vel: 0.34,
+    mem: mem(m, "filsDesEtoiles"), appetite: m.appetite });
   mel.notes.forEach((n) => notes.push(n));
   m.melDeg = mel.endDeg;
   m.chordLabel = degs.map((d) => ROMAN[((d % 7) + 7) % 7]).join(" ") + "（4度堆積）";
   m.note = "3度ではなく4度を積んだ和音を、解決させずにただ平行移動させる。1891年、薔薇十字教団のための劇音楽の前奏曲。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar };
 }
 
 /* 空虚5度の聖歌。3度を薄くして鐘の響きに寄せる */
@@ -358,7 +488,7 @@ function genSonneries(m) {
   m.deg = deg;
   m.chordLabel = "空虚5度＋2オクターヴの重ね";
   m.note = "低音は完全5度だけを鳴らし、聖歌句を2オクターヴ隔てて重ねる。教団の儀式のために書かれた、和声の進まない鐘の音楽。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar };
 }
 
 /* 分散和音の上を、まばらな旋律が漂う後期の書法 */
@@ -378,39 +508,48 @@ function genNocturne(m) {
   }
   m.deg = degs[degs.length - 1];
   const mel = makeMelody({ sc, root, beats: bars * 4, beat, startDeg: m.melDeg,
-    durPool: [2, 3, 1.5, 4, 2, 1, 6], reg: [64, 83], orn: 0.10, rest: 0.22, vel: 0.38 });
+    durPool: [2, 3, 1.5, 4, 2, 1, 6], reg: [64, 83], orn: 0.10, rest: 0.22, vel: 0.38,
+    mem: mem(m, "nocturne"), appetite: m.appetite });
   mel.notes.forEach((n) => notes.push(n));
   m.melDeg = mel.endDeg;
   m.chordLabel = degs.map((d) => ROMAN[((d % 7) + 7) % 7]).join(" → ") + "（分散）";
   m.note = "1919年の晩年様式。左手が和音をほどいて上下し、右手はほとんど休符でできている。標題も洒落もない。";
-  return { notes, length: bars * bar };
+  return { notes, length: bars * bar, bar };
 }
 
 /* 酒場のワルツ。低音—和音—和音の3拍子だけは律儀に守る */
+/* シャンソンのワルツ。ここだけは機能和声と厳格な拍で書く。
+   ジムノペディ用の「解決しない3度関係の漂流」を酒場のワルツに当てると、
+   拍も和声も定まらず、歌にならない（外部からの指摘どおりだった） */
+const VALSE = [0, 0, 4, 4, 3, 3, 4, 0];        /* I I V V IV IV V I */
 function genJeTeVeux(m) {
   const beat = 60 / (m.tempo * 1.55), bar = beat * 3, bars = 4;
   const sc = SCALES[m.scaleName], root = m.root, notes = [];
   const degs = [];
   for (let b = 0; b < bars; b++) {
-    const deg = b % 2 === 0 ? m.deg : nextDeg(m.deg);
+    /* 8小節の型を2フレーズかけて回す。毎小節ランダムに動かさない */
+    const deg = VALSE[(m.valseBar + b) % VALSE.length];
     degs.push(deg);
-    notes.push({ off: b * bar, midi: fold(sp(root, sc, deg), 33, 45), dur: beat * LEG, vel: 0.32, hand: "L" });
+    /* ブン・チャッ・チャッ。低音は必ず1拍目、和音は2・3拍目 */
+    notes.push({ off: b * bar, midi: fold(sp(root, sc, deg), 33, 45), dur: beat * LEG, vel: 0.34, hand: "L" });
     const ch = voice(chordAt(root, sc, deg, 3), 52, 67);
     for (const k of [1, 2])
-      ch.forEach((p, i) => notes.push({ off: b * bar + k * beat + i * 0.008, midi: p,
+      ch.forEach((p, i) => notes.push({ off: b * bar + k * beat + i * 0.006, midi: p,
         dur: beat * LEG, vel: 0.17, hand: "L" }));
   }
+  m.valseBar = (m.valseBar + bars) % VALSE.length;
   m.deg = degs[degs.length - 1];
   const mel = makeMelody({ sc, root, beats: bars * 3, beat, startDeg: m.melDeg,
-    durPool: [1, 1, 2, 0.5, 1.5, 3, 1, 1], reg: [65, 84], orn: 0.16, rest: 0.09, vel: 0.42 });
+    durPool: [1, 1, 2, 0.5, 1.5, 3, 1, 1], reg: [65, 84], orn: 0.16, rest: 0.09, vel: 0.42,
+    mem: mem(m, "jeTeVeux"), appetite: 0.55 });   /* 歌なので偏差は控えめ */
   mel.notes.forEach((n) => notes.push(n));
   m.melDeg = mel.endDeg;
-  m.chordLabel = degs.map((d) => ROMAN[((d % 7) + 7) % 7]).join(" ");
-  m.note = "モンマルトルの酒場で伴奏をして食いつないでいた頃の顔。ジムノペディと同じ人が同じ年に書いている。";
-  return { notes, length: bars * bar };
+  m.chordLabel = degs.map((d) => ROMAN[((d % 7) + 7) % 7]).join(" ") + "（8小節の型）";
+  m.note = "モンマルトルの酒場で伴奏をして食いつないでいた頃の顔。ワルツなので拍は揺らさず、和声も型どおりに回す。";
+  return { notes, length: bars * bar, bar };
 }
 
-const ENGINES = {
+export const ENGINES = {
   gymnopedie: { ja: "ジムノペディ", fr: "Gymnopédie", fn: genGymnopedie },
   gnossienne: { ja: "グノシエンヌ", fr: "Gnossienne", fn: genGnossienne },
   sarabande: { ja: "サラバンド", fr: "Sarabande", fn: genSarabande },
@@ -419,7 +558,7 @@ const ENGINES = {
   filsDesEtoiles: { ja: "星たちの息子", fr: "Le Fils des étoiles", fn: genFilsDesEtoiles },
   sonneries: { ja: "薔薇十字の鐘", fr: "Sonneries de la Rose+Croix", fn: genSonneries },
   nocturne: { ja: "夜想曲", fr: "Nocturne", fn: genNocturne },
-  jeTeVeux: { ja: "ジュ・トゥ・ヴ", fr: "Je te veux", fn: genJeTeVeux },
+  jeTeVeux: { ja: "ジュ・トゥ・ヴ", fr: "Je te veux", fn: genJeTeVeux, steady: true },
 };
 /* 家具の音楽（自動漂流）での出やすさ */
 const ENGINE_W = [
@@ -942,6 +1081,7 @@ export default function SatieInfinity() {
   const salamanderRef = useRef(null), loadingRef = useRef(false), loadGenRef = useRef(0);
   const cursorRef = useRef(0), recRef = useRef([]), midiRef = useRef([]);
   const labelsRef = useRef([]), shownRef = useRef(null), scoreRef = useRef(null);
+  const barsRef = useRef([]);                  /* 小節線の時刻 */
   const blendRef = useRef(null), blindRef = useRef(true);
   blindRef.current = blind;
   const canvasRef = useRef(null), rafRef = useRef(0), mrRef = useRef(null), chunksRef = useRef([]);
@@ -962,6 +1102,7 @@ export default function SatieInfinity() {
     phraseCount: 0, section: 0, gA: 0, gB: 2, ogive: null, ogiveStage: 0,
     vexTheme: null, vexH: null, vexStage: 0, vexCount: 0,
     chordLabel: "—", note: "", cur: "gymnopedie",
+    mem: {}, valseBar: 0, appetite: 1,
   });
 
   const T = () => (typeof Tone.getTransport === "function" ? Tone.getTransport() : Tone.Transport);
@@ -1130,6 +1271,9 @@ export default function SatieInfinity() {
         recRef.current.push(e); midiRef.current.push(e);
       }
       if (midiRef.current.length > 6000) midiRef.current.splice(0, 2000);
+      /* 実譜の小節線。拍子メタから割り出した小節長で刻む */
+      if (sc.barLen > 0.2 && sc.i >= sc.notes.length)
+        for (let x = 0; x < sc.dur; x += sc.barLen) barsRef.current.push(sc.t0 + x);
       /* 送り終えたら、頭から繰り返す */
       if (sc.i >= sc.notes.length && sc.loop) {
         sc.t0 += sc.dur + 2.4; sc.i = 0; sc.pass++;
@@ -1185,6 +1329,9 @@ export default function SatieInfinity() {
             fr: blindRef.current ? "Gymnopédie" : s.name,
             ja: blindRef.current ? "？" : s.jaName, vex: 0,
           });
+          if (s.barLen > 0.2)
+            for (let x = 0; x < (to - from) - 0.01; x += s.barLen)
+              barsRef.current.push(start + x * rate);
           cursorRef.current = start + (to - from) * rate;   /* 継ぎ目に間を置かない */
           bl.left = 0;
           continue;
@@ -1194,10 +1341,12 @@ export default function SatieInfinity() {
       } else if (c.autoMode && m.phraseCount % 6 === 0) m.cur = wpick(ENGINE_W).k;
       else if (!c.autoMode) m.cur = c.engine;
 
-      /* 混在モードでは息継ぎもしない。拍が乱れた瞬間に生成側だと分かるため */
-      const cadence = !blendRef.current && m.phraseCount % 4 === 3;
+      /* 混在モードでは息継ぎもしない。拍が乱れた瞬間に生成側だと分かるため。
+         ワルツなど拍を守る様式も同じ扱いにする（揺らすと歌にならない） */
+      const steady = !!blendRef.current || !!ENGINES[m.cur].steady;
+      const cadence = !steady && m.phraseCount % 4 === 3;
       const ph = ENGINES[m.cur].fn(m);
-      humanize(ph, c.rubato, cadence, !!blendRef.current);
+      humanize(ph, c.rubato, cadence, steady);
       const start = cursorRef.current;
       t.schedule((time) => {
         /* 発音の瞬間に参照する。読み込み完了で音源が差し替わっても追随させるため */
@@ -1208,6 +1357,11 @@ export default function SatieInfinity() {
           catch (e) {}
         });
       }, start);
+      /* 小節線。その様式の小節長ぶんだけ刻む（原譜に小節線がない曲は引かない） */
+      if (ph.bar > 0.2)
+        for (let x = 0; x < ph.length - 0.01; x += ph.bar)
+          barsRef.current.push(start + x);
+
       /* 五線上の位置は、その音が書かれた時点の調と旋法で決まる */
       const sg = getSpell(m.root, m.scaleName);
       ph.notes.forEach((n) => {
@@ -1225,11 +1379,12 @@ export default function SatieInfinity() {
         chord: blendRef.current ? (hide ? "？" : "生成") : m.chordLabel,
         note: hide ? "本物と生成が入れ替わりながら続く。どちらが鳴っているかは伏せてある。" : m.note,
         eng: m.cur, vex: m.vexCount,
-        fr: ENGINES[m.cur].fr, ja: hide ? "？" : ENGINES[m.cur].ja });
+        fr: ENGINES[m.cur].fr, ja: hide ? "？" : ENGINES[m.cur].ja,
+        dev: hide ? null : m.mem[m.cur] });
 
       /* 継ぎ目の間。以前は毎回0〜0.5秒の無音を挟んでいたので、
          フレーズが変わるたび拍が抜けて聞こえた。息継ぎは終止だけにする */
-      const breath = blendRef.current ? 0        /* 混在中は小節の升目を崩さない */
+      const breath = steady ? 0                  /* 升目を崩さない */
         : m.cur === "ogive" ? 0
         : (cadence ? rnd(0.10, 0.42) : rnd(-0.02, 0.05)) * c.oddity;
       cursorRef.current = start + ph.length + breath;
@@ -1319,6 +1474,17 @@ export default function SatieInfinity() {
         }
     };
     staffLines(0, w);
+
+    /* 小節線。両譜表を貫いて引く。
+       グノシエンヌ・オジーヴ・ヴェクサシオンは原譜に小節線がないので出ない */
+    barsRef.current = barsRef.current.filter((bt) => bt > now - WIN);
+    ctx.strokeStyle = "rgba(74,58,38,0.42)"; ctx.lineWidth = 1;
+    barsRef.current.forEach((bt) => {
+      const bx = Math.round(((bt - (now - WIN * NOW_X)) / WIN) * w) + 0.5;
+      if (bx < X0 || bx > w) return;
+      ctx.beginPath(); ctx.moveTo(bx, yOf(38)); ctx.lineTo(bx, yOf(30)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(bx, yOf(26)); ctx.lineTo(bx, yOf(18)); ctx.stroke();
+    });
 
     /* 音符（音部記号の内側には流さない） */
     ctx.save();
@@ -1741,7 +1907,7 @@ export default function SatieInfinity() {
     const t = T();
     t.stop(); t.cancel(); t.seconds = 0;
     cursorRef.current = 0.6; recRef.current = []; midiRef.current = [];
-    labelsRef.current = []; shownRef.current = null;
+    labelsRef.current = []; shownRef.current = null; barsRef.current = [];
     mus.current.phraseCount = 0; mus.current.vexStage = 0; mus.current.ogiveStage = 0; mus.current.ogive = null;
     const sc = scoreRef.current;
     if (sc) { sc.i = 0; sc.t0 = 0.8; sc.pass = 1; labelsRef.current.push(scoreLabel(sc)); }
@@ -2050,6 +2216,20 @@ export default function SatieInfinity() {
             <div style={{ fontSize: 15.5, lineHeight: 1.65, color: C.text, opacity: 0.85, minHeight: 72 }}>
               {info.note || "停止中。"}
             </div>
+            {info.dev && info.dev.motif && (
+              <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid rgba(184,147,74,0.18)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                  <span style={S.lab}>偏差機関 — Déviation</span>
+                  <span style={{ ...S.lab, color: C.gold }}>
+                    {"●".repeat(Math.round((info.dev.fam || 0) * 5)).padEnd(5, "○")} 慣れ ／ 偏差 {info.dev.devCount || 0}
+                  </span>
+                </div>
+                <div style={{ ...S.lab, marginTop: 5, textTransform: "none", letterSpacing: "0.05em",
+                  color: info.dev.freeze > 0 ? C.red : C.text, opacity: 0.8, lineHeight: 1.6 }}>
+                  {info.dev.last || "—"}
+                </div>
+              </div>
+            )}
             <div style={{ marginTop: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
                 <span style={S.lab}>サティ度（参考値）</span>
