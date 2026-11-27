@@ -7,6 +7,65 @@ import * as Tone from "tone";
    位相生成 → 先読みスケジューラ → Salamander(または felt fallback)
    ══════════════════════════════════════════════════════════════ */
 
+/* ─── 性能プロファイル ───────────────────────────────
+   非力なAndroid端末（例: KTC MegPad A25Q5 / Snapdragon 662）では、
+   音声バッファが小さいと処理が間に合わず音が割れる（アンダーラン）。
+   生成して流すだけで即応性は要らないので、軽量モードでは
+   バッファを大きく取り（latencyHint: "playback"）、先読みも長くする。
+   タブレットのChromeは既定で「PC版サイト」を名乗りUAからAndroidが消えるので、
+   タッチ対応のLinuxも同じ扱いにする。
+   ?perf=lite / ?perf=full で強制、画面のボタンで切り替え（localStorageに保存）。 */
+export const PERF = (() => {
+  const base = { lite: false, auto: false, touch: false };
+  if (typeof window === "undefined" || typeof navigator === "undefined") return base;
+  let force = null;
+  try {
+    const q = new URLSearchParams(window.location.search).get("perf");
+    force = q === "lite" || q === "full" ? q : window.localStorage.getItem("satie.perf");
+    if (force !== "lite" && force !== "full") force = null;
+  } catch (e) {}
+  const ua = navigator.userAgent || "", plat = navigator.platform || "";
+  const touch = (navigator.maxTouchPoints || 0) > 0;
+  const mobileUA = /Android|iPhone|iPad|iPod/i.test(ua);
+  const touchDesktopUA = touch && (/Linux/i.test(plat) || /Mac/i.test(plat)) && !/CrOS/.test(ua);
+  const weak = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
+  const auto = mobileUA || touchDesktopUA || weak;
+  return { lite: force ? force === "lite" : auto, auto, touch };
+})();
+const DPR_CAP = PERF.lite ? 1.5 : 2;          /* 画素数を抑える。1080pパネルなら実質そのまま */
+const TAIL_N = PERF.lite ? 6 : 10;            /* 落下する音の尾の分割数 */
+const CORE_WAIT = PERF.lite ? 15000 : 2500;   /* 合成音に落とす前にSalamanderを待つ時間 */
+if (PERF.lite) {
+  try {
+    /* Tone は読み込まれた時点で既定のコンテキストを作っている。差し替えたら
+       古いほうは閉じる（開いたままだと音声スレッドが2本走り続ける） */
+    const old = Tone.getContext();
+    Tone.setContext(new Tone.Context({ latencyHint: "playback", lookAhead: 0.3 }));
+    try { old.dispose(); } catch (e) {}
+  } catch (e) { console.warn("[satie] 音声コンテキストを軽量設定にできず:", e); }
+}
+
+/* ─── 描画の使い回し ───────────────────────────────
+   紙地・五線・音部記号・鍵盤は毎フレーム同じ絵なので、一度描いて貼る。
+   ctx の拡大率に合わせた解像度で持つので、貼っても滲まない */
+const LAYERS = new Map();
+let FONT_GEN = 0;                             /* 書体が届いたら作り直す */
+function layer(ctx, key, w, h, paint) {
+  const sc = Math.abs(ctx.getTransform().a) || 1;
+  const k = `${key}|${w}|${h}|${sc}|${FONT_GEN}`;
+  let cv = LAYERS.get(k);
+  if (!cv) {
+    if (LAYERS.size > 16) LAYERS.clear();
+    cv = document.createElement("canvas");
+    cv.width = Math.max(1, Math.ceil(w * sc)); cv.height = Math.max(1, Math.ceil(h * sc));
+    const c = cv.getContext("2d");
+    c.setTransform(sc, 0, 0, sc, 0, 0);
+    paint(c);
+    LAYERS.set(k, cv);
+  }
+  ctx.drawImage(cv, 0, 0, cv.width / sc, cv.height / sc);
+}
+
 /* ─── 汎用 ─── */
 const NN = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const midiName = (m) => NN[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
@@ -855,7 +914,8 @@ function download(data, name, type) {
   const url = URL.createObjectURL(new Blob([data], { type }));
   const a = document.createElement("a");
   a.href = url; a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  /* Androidは保存の開始が遅い。早く破棄すると録画の保存に失敗する */
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 /* ─── Salamander Grand Piano ───────────────────────────────
@@ -971,7 +1031,23 @@ const WIN = 15;            /* 譜面に映す秒数 */
 const NOW_X = 0.72;        /* 赤線（現在）の横位置 */
 const FALL = 2.0;          /* 音符が譜面を離れてから鍵に届くまでの秒数 */
 const BAND_H = 290, LANE_H = 132, KB_H = 96;
-const PANEL_H = BAND_H + LANE_H + KB_H;
+/* 横長の大画面（24.5型・1920×1080 など）では2段組にして、版面を画面いっぱいに取る。
+   uiScale は文字と操作類の拡大率。等倍表示の1080pだと字が小さすぎるので広げる */
+const viewport = () => (typeof window === "undefined" ? { w: 1024, h: 768 }
+  : { w: window.innerWidth, h: window.innerHeight });
+const isWide = (vp) => vp.w >= 1180 && vp.w > vp.h * 1.2;
+const uiScale = (vp) => (isWide(vp) ? clamp(vp.w / 1500, 1, 1.4) : 1);
+const SIDE_W = 380;
+function panelDims(vp) {
+  if (!isWide(vp)) return { band: BAND_H, lane: LANE_H, kb: KB_H };
+  const U = uiScale(vp);
+  const W = vp.w - 48 - 22 - SIDE_W * U;                 /* 版面の幅 */
+  /* 題字・注記・ボタン列を除いた残りの高さを版面に充てる */
+  const H = Math.round(clamp(vp.h - 60 - 205 * U, 400, 940) / 2) * 2;
+  const kb = Math.round(clamp((W / KB.count) * 4.6, 84, H * 0.22));
+  const band = Math.round((H - kb) * 0.69);
+  return { band, lane: H - kb - band, kb };
+}
 /* 進み具合 q のときの、譜面上の横位置。now に依らず決まる */
 const fallX = (q, w) => (FALL * (1 - q) / WIN + NOW_X) * w;
 const lerp3 = (a, b, t) =>
@@ -1032,6 +1108,9 @@ const fitFont = (ctx, text, maxW, family, maxPx, minPx) => {
   ctx.font = `${minPx}px ${family}`;
 };
 
+/* 音量つまみ（0〜100）を利得に。耳には2乗くらいが素直に聞こえる */
+const volGain = (v) => Math.pow(clamp(v, 0, 100) / 100, 2);
+
 /* 小見出しの字面。Slider から使うのでコンポーネントの外に置く */
 const LAB = { fontFamily: "Cousine, monospace", fontSize: 9.5, letterSpacing: "0.22em",
   textTransform: "uppercase", color: C.mute };
@@ -1047,7 +1126,7 @@ function Slider({ label, val, set, min, max, step, fmt }) {
       </div>
       <input type="range" min={min} max={max} step={step} value={val}
         onChange={(e) => set(parseFloat(e.target.value))}
-        style={{ width: "100%", accentColor: C.gold }} />
+        style={{ width: "100%", accentColor: C.gold, ...(PERF.touch ? { height: 30, margin: 0 } : null) }} />
     </div>
   );
 }
@@ -1076,6 +1155,18 @@ export default function SatieInfinity() {
   const [drag, setDrag] = useState(false);
   const [blendOn, setBlendOn] = useState(false);
   const [blind, setBlind] = useState(true);
+  const [vol, setVol] = useState(() => {
+    try { const v = parseFloat(window.localStorage.getItem("satie.vol")); return v >= 0 && v <= 100 ? v : 100; }
+    catch (e) { return 100; }
+  });
+  const [vp, setVp] = useState(viewport);
+  const wide = isWide(vp), U = uiScale(vp);
+  const dims = panelDims(vp);
+  const panelH = dims.band + dims.lane + dims.kb;
+  const dimsRef = useRef(dims);
+  dimsRef.current = dims;
+  const outRef = useRef(null), volRef = useRef(vol);
+  volRef.current = vol;
 
   const sampRef = useRef(null), filtRef = useRef(null), masterRef = useRef(null);
   const salamanderRef = useRef(null), loadingRef = useRef(false), loadGenRef = useRef(0);
@@ -1087,6 +1178,13 @@ export default function SatieInfinity() {
   const canvasRef = useRef(null), rafRef = useRef(0), mrRef = useRef(null), chunksRef = useRef([]);
   const recCanvasRef = useRef(null), recordingRef = useRef(false);
   const waitRef = useRef(false), startAtRef = useRef(0);   /* 演奏を始めた時刻 */
+  const runningRef = useRef(false);
+  runningRef.current = running;
+  /* 描画の調速。level 0＝毎フレーム / 1＝30fps / 2＝30fps＋等倍 */
+  const govRef = useRef({ level: 0, last: 0, lastRec: 0, pruned: 0, sum: 0, n: 0, slow: 0, liveAt: 0, live: false });
+  const latRef = useRef({ v: 0, at: -1e9 });
+  const fitRef = useRef(() => {});
+  const [gfx, setGfx] = useState(0);
   const notationRef = useRef(notation);
   notationRef.current = notation;
   const syncRef = useRef(0);
@@ -1120,8 +1218,19 @@ export default function SatieInfinity() {
       const ctx = CTX(), t = T();
       let at = ctx.immediate();
       if (!forRecording) {
-        const raw = ctx.rawContext || ctx;
-        at -= (raw.outputLatency || raw.baseLatency || 0);
+        /* outputLatency は Tone が包んだコンテキストには出ていないので、素のものから読む。
+           Androidは出力までが長く（百ミリ秒単位）、ここを取り損ねると音が画より遅れる。
+           値は細かく揺れるので、ときどき読んで均す（毎フレーム読むと画が震える） */
+        const L = latRef.current, ms = performance.now();
+        if (ms - L.at > 500) {
+          const raw = ctx.rawContext || ctx;
+          const nat = raw._nativeAudioContext || raw._nativeContext || raw;
+          const ol = nat.outputLatency > 0 ? nat.outputLatency : (nat.baseLatency || raw.baseLatency || 0);
+          const v = clamp(ol || 0, 0, 1);
+          L.v = L.at < 0 || Math.abs(v - L.v) > 0.08 ? v : L.v + (v - L.v) * 0.25;
+          L.at = ms;
+        }
+        at -= L.v;
       }
       return t.getSecondsAtTime(Math.max(0, at));
     } catch (e) {
@@ -1133,9 +1242,19 @@ export default function SatieInfinity() {
   useEffect(() => {
     const l = document.createElement("link");
     l.rel = "stylesheet";
-    l.href = "https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,500;1,300;1,400&family=Petit+Formal+Script&family=Cousine&display=swap";
+    l.href = "https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,500;1,300;1,400&family=Petit+Formal+Script&family=Cousine&family=Noto+Music&display=swap";
+    /* 音部記号（U+1D11E など）を持つ書体はAndroidに入っているとは限らない。
+       Noto Music を取り寄せ、届いたら使い回しの絵を作り直す */
+    const bump = () => { FONT_GEN++; };
+    l.onload = () => {
+      try { document.fonts.load("20px 'Noto Music'", GLYPH.gclef + GLYPH.fclef).then(bump, () => {}); } catch (e) {}
+    };
     document.head.appendChild(l);
-    return () => { try { document.head.removeChild(l); } catch (e) {} };
+    try { document.fonts.addEventListener("loadingdone", bump); } catch (e) {}
+    return () => {
+      try { document.fonts.removeEventListener("loadingdone", bump); } catch (e) {}
+      try { document.head.removeChild(l); } catch (e) {}
+    };
   }, []);
 
   /* 信号経路（音源より先に一度だけ組む） */
@@ -1145,7 +1264,12 @@ export default function SatieInfinity() {
     const rev = new Tone.Reverb({ decay: 3.6, preDelay: 0.02, wet: 0.3 });
     if (rev.ready) { try { await rev.ready; } catch (e) {} }
     const filt = new Tone.Filter({ type: "lowpass", frequency: 4800, rolloff: -12, Q: 0.4 });
-    filt.connect(rev); rev.connect(master); master.connect(DEST());
+    filt.connect(rev); rev.connect(master);
+    /* 音量つまみ。演奏指示が動かす master とは別に、出口で掛ける */
+    const out = new Tone.Gain(volGain(volRef.current));
+    out.connect(DEST()); outRef.current = out;
+    /* 出口の最大値は実測で0.28ほど（上限1.0）。歪み止めの圧縮は要らない */
+    master.connect(out);
     filtRef.current = filt; masterRef.current = master;
     return filt;
   }, []);
@@ -1234,7 +1358,9 @@ export default function SatieInfinity() {
        遅いときは待たずに合成音で始め、揃い次第そのまま差し替わる */
     let core; const ready = new Promise((r) => (core = r));
     loadSalamander(filt, core);
-    await Promise.race([ready, new Promise((r) => setTimeout(r, 2500))]);
+    /* 軽量モードでは長めに待つ。合成音（FM 24声×2）のほうがずっと重く、
+       非力な端末ではそれ自体が音割れの原因になる */
+    await Promise.race([ready, new Promise((r) => setTimeout(r, CORE_WAIT))]);
   }, [buildChain, buildFelt, loadSalamander]);
 
   /* 手動で読み直す（回線が復帰したとき用） */
@@ -1454,7 +1580,6 @@ export default function SatieInfinity() {
      小節線は引かない — グノシエンヌに倣う */
   const paintStaff = useCallback((ctx, w, h, now) => {
     const INK = "#241c10", LINE = "rgba(74,58,38,0.5)";
-    paper(ctx, w, h);
 
     const SP = h / 19;                       /* 線と線の間隔 */
     const yMid = h / 2;                      /* ここが中央ハ（step 28） */
@@ -1465,7 +1590,7 @@ export default function SatieInfinity() {
     const sg = getSpell(mus.current.root, mus.current.scaleName);
     const KX = SP * 4.6;                     /* 調号の開始位置 */
     const X0 = KX + sg.sigList.reduce((s, a) => s + SP * (ACC_W[a.alt] + 0.06), 0) + SP * 0.7;
-    const staffLines = (x0, x1) => {
+    const staffLines = (ctx, x0, x1) => {
       ctx.strokeStyle = LINE; ctx.lineWidth = 1;
       for (const [lo] of [TREBLE, BASS])
         for (let i = 0; i < 5; i++) {
@@ -1473,11 +1598,10 @@ export default function SatieInfinity() {
           ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x1, y); ctx.stroke();
         }
     };
-    staffLines(0, w);
+    layer(ctx, "staffbg", w, h, (c) => { paper(c, w, h); staffLines(c, 0, w); });
 
     /* 小節線。両譜表を貫いて引く。
        グノシエンヌ・オジーヴ・ヴェクサシオンは原譜に小節線がないので出ない */
-    barsRef.current = barsRef.current.filter((bt) => bt > now - WIN);
     ctx.strokeStyle = "rgba(74,58,38,0.42)"; ctx.lineWidth = 1;
     barsRef.current.forEach((bt) => {
       const bx = Math.round(((bt - (now - WIN * NOW_X)) / WIN) * w) + 0.5;
@@ -1495,7 +1619,7 @@ export default function SatieInfinity() {
       const x = ((n.t - (now - WIN * NOW_X)) / WIN) * w;
       if (x < X0 - SP * 3 || x > w + SP * 3) return;
       const step = n.step != null ? n.step : stepOf(n.midi, 0, 0);
-      const key = Math.round(n.t * 14) + (step >= 28 ? "T" : "B");
+      const key = Math.round(n.t * 14) * 2 + (step >= 28 ? 1 : 0);
       let g = chords.get(key);
       if (!g) { g = { x, t: n.t, treble: step >= 28, lo: step, hi: step, dur: n.dur, ns: [] }; chords.set(key, g); }
       g.lo = Math.min(g.lo, step); g.hi = Math.max(g.hi, step);
@@ -1522,10 +1646,8 @@ export default function SatieInfinity() {
         if (step > hi) for (let s = hi + 2; s <= step; s += 2) led(s);
         if (step < lo) for (let s = lo - 2; s >= step; s -= 2) led(s);
         /* 符頭 */
-        ctx.save(); ctx.translate(x, yOf(step)); ctx.rotate(-0.33);
-        ctx.beginPath(); ctx.ellipse(0, 0, SP * 0.62, SP * 0.47, 0, 0, Math.PI * 2);
+        ctx.beginPath(); ctx.ellipse(x, yOf(step), SP * 0.62, SP * 0.47, -0.33, 0, Math.PI * 2);
         if (filled) ctx.fill(); else { ctx.lineWidth = SP * 0.17; ctx.stroke(); }
-        ctx.restore();
       });
 
       /* 符幹（和音に1本）と符尾。
@@ -1571,31 +1693,35 @@ export default function SatieInfinity() {
     ctx.restore();
     ctx.globalAlpha = 1;
 
-    /* 音部記号と調号。流れてきた音符を隠してから五線を引き直す */
-    ctx.fillStyle = C.paper; ctx.fillRect(0, 0, X0 - SP * 0.3, h);
-    staffLines(0, X0 - SP * 0.3);
-    ctx.fillStyle = INK;
-    glyph(ctx, GLYPH.gclef, SP * 1.5, yOf(38) - SP * 1.25, SP * 6.6);
-    glyph(ctx, GLYPH.fclef, SP * 1.5, yOf(26) - SP * 0.15, SP * 3.3);
+    /* 音部記号と調号。流れてきた音符を隠してから五線を引き直す。
+       調が変わるまで同じ絵なので使い回す（記号の採寸は毎フレームやると重い） */
+    const sigKey = sg.sigList.map((a) => a.L + ":" + a.alt).join(",");
+    layer(ctx, "clef|" + sigKey, Math.ceil(X0 + SP * 2), h, (ctx) => {
+      ctx.fillStyle = C.paper; ctx.fillRect(0, 0, X0 - SP * 0.3, h);
+      staffLines(ctx, 0, X0 - SP * 0.3);
+      ctx.fillStyle = INK;
+      glyph(ctx, GLYPH.gclef, SP * 1.5, yOf(38) - SP * 1.25, SP * 6.6);
+      glyph(ctx, GLYPH.fclef, SP * 1.5, yOf(26) - SP * 0.15, SP * 3.3);
 
-    let kx = KX;
-    sg.sigList.forEach(({ L, alt }) => {
-      const wA = SP * ACC_W[alt];
-      for (const bass of [false, true])
-        drawAcc(ctx, alt, kx + wA / 2, yOf(sigStep(L, alt, bass)), SP);
-      kx += wA + SP * 0.06;
+      let kx = KX;
+      sg.sigList.forEach(({ L, alt }) => {
+        const wA = SP * ACC_W[alt];
+        for (const bass of [false, true])
+          drawAcc(ctx, alt, kx + wA / 2, yOf(sigStep(L, alt, bass)), SP);
+        kx += wA + SP * 0.06;
+      });
+
+      /* 大括弧。先が細く中ほどが太い、両端で中央にくびれる形 */
+      const yT = yOf(38), yB = yOf(18), half = (yB - yT) / 2, bx = SP * 0.5, k = SP * 0.58;
+      ctx.fillStyle = INK;
+      ctx.beginPath();
+      ctx.moveTo(bx + k, yT);
+      ctx.bezierCurveTo(bx - k * 0.55, yT + half * 0.42, bx + k * 0.85, yMid - half * 0.3, bx - k * 0.15, yMid);
+      ctx.bezierCurveTo(bx + k * 0.85, yMid + half * 0.3, bx - k * 0.55, yB - half * 0.42, bx + k, yB);
+      ctx.bezierCurveTo(bx + k * 0.2, yB - half * 0.44, bx + k * 1.5, yMid + half * 0.32, bx + k * 0.55, yMid);
+      ctx.bezierCurveTo(bx + k * 1.5, yMid - half * 0.32, bx + k * 0.2, yT + half * 0.44, bx + k, yT);
+      ctx.fill();
     });
-
-    /* 大括弧。先が細く中ほどが太い、両端で中央にくびれる形 */
-    const yT = yOf(38), yB = yOf(18), half = (yB - yT) / 2, bx = SP * 0.5, k = SP * 0.58;
-    ctx.fillStyle = INK;
-    ctx.beginPath();
-    ctx.moveTo(bx + k, yT);
-    ctx.bezierCurveTo(bx - k * 0.55, yT + half * 0.42, bx + k * 0.85, yMid - half * 0.3, bx - k * 0.15, yMid);
-    ctx.bezierCurveTo(bx + k * 0.85, yMid + half * 0.3, bx - k * 0.55, yB - half * 0.42, bx + k, yB);
-    ctx.bezierCurveTo(bx + k * 0.2, yB - half * 0.44, bx + k * 1.5, yMid + half * 0.32, bx + k * 0.55, yMid);
-    ctx.bezierCurveTo(bx + k * 1.5, yMid - half * 0.32, bx + k * 0.2, yT + half * 0.44, bx + k, yT);
-    ctx.fill();
     const nx = w * NOW_X;
     ctx.strokeStyle = C.red; ctx.lineWidth = 1.4;
     ctx.beginPath(); ctx.moveTo(nx, yOf(38) - SP); ctx.lineTo(nx, yOf(18) + SP); ctx.stroke();
@@ -1635,57 +1761,61 @@ export default function SatieInfinity() {
       if (!p || n.vel > p.vel) on.set(n.midi, n);
     });
 
-    ctx.fillStyle = C.ink; ctx.fillRect(0, 0, w, h);
     const FELT = 4;                                     /* 鍵の手前の赤いフェルト */
-    ctx.fillStyle = C.red; ctx.fillRect(0, 0, w, FELT);
     const top = FELT, kh = h - FELT;
     const kw = w / KB.count, bw = kw * 0.64, bh = kh * 0.62;
     const rad = Math.min(3, kw * 0.2);
-    const key = (x, y, ww, hh) => {
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(x, y, ww, hh, [0, 0, rad, rad]);
-      else ctx.rect(x, y, ww, hh);
+    const key = (c, x, y, ww, hh) => {
+      c.beginPath();
+      if (c.roundRect) c.roundRect(x, y, ww, hh, [0, 0, rad, rad]);
+      else c.rect(x, y, ww, hh);
+    };
+    const white = (c, i, hit, grad) => {
+      c.fillStyle = hit ? (KEY_ON[hit.hand] || KEY_ON.R) : grad;
+      key(c, i * kw + 0.5, top, kw - 1, kh); c.fill();
+      c.strokeStyle = "rgba(74,58,38,0.45)"; c.lineWidth = 1; c.stroke();
+    };
+    const black = (c, m, hit) => {
+      const cx = keyX(m, w);
+      c.fillStyle = hit ? (KEY_ON_B[hit.hand] || KEY_ON_B.R) : "#241c10";
+      key(c, cx - bw / 2, top, bw, bh); c.fill();
+      if (!hit) {
+        c.fillStyle = "rgba(255,255,255,0.10)";
+        key(c, cx - bw / 2, top, bw, bh * 0.16); c.fill();
+      }
+    };
+    /* オクターヴの目印。中央ハだけ色を変える */
+    const label = (c, m) => {
+      if (kw <= 9 || m % 12) return;
+      c.font = `${Math.min(9, kw * 0.62)}px ${F_MONO}`;
+      c.textAlign = "center";
+      c.fillStyle = m === 60 ? C.red : "rgba(74,58,38,0.5)";
+      c.fillText("C" + (m / 12 - 1), KB.at[m] * kw + kw / 2, top + kh - 5);
+      c.textAlign = "left";
     };
 
-    /* 白鍵 */
-    KB.white.forEach((m, i) => {
-      const x = i * kw, hit = on.get(m);
-      if (hit) ctx.fillStyle = KEY_ON[hit.hand] || KEY_ON.R;
-      else {
-        const g = ctx.createLinearGradient(0, top, 0, top + kh);
-        g.addColorStop(0, "#f0e7d3"); g.addColorStop(1, C.paper2);
-        ctx.fillStyle = g;
-      }
-      key(x + 0.5, top, kw - 1, kh); ctx.fill();
-      ctx.strokeStyle = "rgba(74,58,38,0.45)"; ctx.lineWidth = 1; ctx.stroke();
+    /* 誰も触れていない鍵盤は一度だけ描く。88鍵を毎フレーム塗り直さない */
+    layer(ctx, "keys", w, h, (c) => {
+      c.fillStyle = C.ink; c.fillRect(0, 0, w, h);
+      c.fillStyle = C.red; c.fillRect(0, 0, w, FELT);
+      const g = c.createLinearGradient(0, top, 0, top + kh);
+      g.addColorStop(0, "#f0e7d3"); g.addColorStop(1, C.paper2);
+      KB.white.forEach((m, i) => white(c, i, null, g));
+      for (let m = KB_LO; m <= KB_HI; m++) if (isBlack(m)) black(c, m, null);
+      KB.white.forEach((m) => label(c, m));
     });
+    if (!on.size) return;
 
-    /* 黒鍵は白鍵の上に重ねる */
-    for (let m = KB_LO; m <= KB_HI; m++) {
-      if (!isBlack(m)) continue;
-      const pc = ((m % 12) + 12) % 12;
-      const cx = keyX(m, w);
-      const hit = on.get(m);
-      ctx.fillStyle = hit ? (KEY_ON_B[hit.hand] || KEY_ON_B.R) : "#241c10";
-      key(cx - bw / 2, top, bw, bh); ctx.fill();
-      if (!hit) {
-        ctx.fillStyle = "rgba(255,255,255,0.10)";
-        key(cx - bw / 2, top, bw, bh * 0.16); ctx.fill();
-      }
-    }
-
-    /* オクターヴの目印。中央ハだけ色を変える */
-    if (kw > 9) {
-      ctx.font = `${Math.min(9, kw * 0.62)}px ${F_MONO}`;
-      ctx.textAlign = "center";
-      KB.white.forEach((m, i) => {
-        if (m % 12) return;
-        const oct = m / 12 - 1;
-        ctx.fillStyle = m === 60 ? C.red : "rgba(74,58,38,0.5)";
-        ctx.fillText("C" + oct, i * kw + kw / 2, top + kh - 5);
-      });
-      ctx.textAlign = "left";
-    }
+    /* 光っている鍵だけ上から塗る。白鍵を塗ると隣の黒鍵が欠けるので、それも描き直す */
+    const redo = new Set();
+    on.forEach((hit, m) => {
+      if (m < KB_LO || m > KB_HI) return;
+      if (isBlack(m)) { redo.add(m); return; }
+      white(ctx, KB.at[m], hit, null); label(ctx, m);
+      if (m - 1 >= KB_LO && isBlack(m - 1)) redo.add(m - 1);
+      if (m + 1 <= KB_HI && isBlack(m + 1)) redo.add(m + 1);
+    });
+    redo.forEach((m) => black(ctx, m, on.get(m)));
   }, []);
 
   /* 表示切替。画面も録画も同じものが出る */
@@ -1720,7 +1850,7 @@ export default function SatieInfinity() {
         return [sx + (xk - sx) * e, ys + (yk - ys) * Math.pow(q, 1.15)];
       };
       /* 尾。譜面の上では細く、降りるほど太く明るく */
-      const N = 10, span = 0.34;
+      const N = TAIL_N, span = 0.34;
       ctx.lineCap = "round";
       for (let k = 0; k < N; k++) {
         const a = Math.max(0, q0 - span * (k + 1) / N), b = Math.max(0, q0 - span * k / N);
@@ -1882,22 +2012,52 @@ export default function SatieInfinity() {
   }, [paintPanel]);
 
   /* 描画ループ */
-  const draw = useCallback(() => {
+  const draw = useCallback((ts) => {
     rafRef.current = requestAnimationFrame(draw);
+    const g = govRef.current;
+    if (!(ts > 0)) ts = performance.now();
+    const live = runningRef.current || recordingRef.current;
+    if (live !== g.live) { g.live = live; g.liveAt = ts; g.sum = 0; g.n = 0; g.slow = 0; }
+    /* 止まっている間は絵が動かないので、ゆっくり描けば足りる（発熱と電池のため）。
+       60fpsを保てない端末では30fpsに揃える。間引くと音声側にCPUが回り、
+       不揃いな60fpsよりも滑らかに見える */
+    const gap = !live ? 240 : g.level > 0 ? 30 : 0;
+    const dt = ts - g.last;
+    if (dt < gap - 4) return;
+    g.last = ts;
+    /* 調速。始めた直後（読み込みと復号で重い）は測らない。下げる一方で、戻さない */
+    if (live && g.level < 2 && dt < 250 && ts - g.liveAt > 4000) {
+      g.sum += dt; g.n++;
+      if (g.n >= 90) {
+        g.slow = g.sum / g.n > (g.level ? 40 : 21) ? g.slow + 1 : 0;
+        g.sum = 0; g.n = 0;
+        if (g.slow >= 2) {
+          g.level++; g.slow = 0; g.liveAt = ts; setGfx(g.level);
+          if (g.level === 2) fitRef.current();
+        }
+      }
+    }
     /* 画面はスピーカーで聞こえている時刻、録画は録り口の時刻。基準が違う。
        そこから、目で合わせた分だけ映像を遅らせる（過去の状態を描く） */
     const trim = syncRef.current / 1000;
     const now = audioNow(false) - trim;
     const recNow = (recordingRef.current ? audioNow(true) : audioNow(false)) - trim;
-    recRef.current = recRef.current.filter((n) => n.t > Math.min(now, recNow) - 15);
+    /* 古い音の掃除は1秒に1度。毎フレーム配列を作り直すとGCで引っかかる */
+    if (ts - g.pruned > 1000) {
+      g.pruned = ts;
+      const old = Math.min(now, recNow);
+      recRef.current = recRef.current.filter((n) => n.t > old - 15);
+      barsRef.current = barsRef.current.filter((bt) => bt > old - WIN);
+    }
     syncInfo(now);
     const cv = canvasRef.current;
     if (cv) {
       const ctx = cv.getContext("2d"), dpr = cv._dpr || 1;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      paintPanel(ctx, cv.width / dpr, now, { band: BAND_H, lane: LANE_H, kb: KB_H });
+      paintPanel(ctx, cv.width / dpr, now, dimsRef.current);
     }
-    if (recordingRef.current) paintVideo(recNow);
+    /* 録画は30fpsで取り込むので、それ以上描いても捨てられる */
+    if (recordingRef.current && ts - g.lastRec > 29) { g.lastRec = ts; paintVideo(recNow); }
   }, [paintPanel, paintVideo, syncInfo, audioNow]);
 
   /* 起動・停止 */
@@ -1979,15 +2139,28 @@ export default function SatieInfinity() {
   }, [loadScore]);
 
   useEffect(() => {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const fit = (cv, cssH) => {
+    /* 画面の回転や窓幅の変化にも追随する（回転できるモニターなので） */
+    const fit = () => {
+      const cv = canvasRef.current;
       if (!cv) return;
-      const r = cv.getBoundingClientRect();
-      cv.width = r.width * dpr; cv.height = cssH * dpr; cv._dpr = dpr;
+      const dpr = govRef.current.level >= 2 ? 1 : Math.min(DPR_CAP, window.devicePixelRatio || 1);
+      const cw = cv.clientWidth;               /* 枠線を除いた、絵が載る幅 */
+      const d = dimsRef.current;
+      const W = Math.round(cw * dpr), H = Math.round((d.band + d.lane + d.kb) * dpr);
+      if (!cw || (cv.width === W && cv.height === H && cv._dpr === dpr)) return;
+      cv.width = W; cv.height = H; cv._dpr = dpr;
+      govRef.current.last = 0;                /* すぐ描き直す */
     };
-    fit(canvasRef.current, PANEL_H);
+    fitRef.current = fit;
+    fit();
+    /* 幅と高さから版面の寸法を決め直す。寸法が変わると下の effect が合わせ直す */
+    const onSize = () => { setVp(viewport()); fit(); };
+    window.addEventListener("resize", onSize);
+    window.addEventListener("orientationchange", onSize);
     rafRef.current = requestAnimationFrame(draw);
     return () => {
+      window.removeEventListener("resize", onSize);
+      window.removeEventListener("orientationchange", onSize);
       cancelAnimationFrame(rafRef.current);
       loadGenRef.current++;            /* 進行中の読み込みを孤児にする */
       try { const t = T(); t.cancel(); t.stop(); } catch (e) {}
@@ -1995,6 +2168,65 @@ export default function SatieInfinity() {
       sampRef.current = null; salamanderRef.current = null;
     };
   }, [draw]);
+
+  /* 鳴らしている間は画面を消させない。動画ではないので、放っておくと
+     端末のスリープで画面が落ちる。戻ってきたら音声も起こし直す */
+  useEffect(() => {
+    if (!running) return;
+    let lock = null, dead = false;
+    const hold = async () => {
+      try {
+        if (!dead && !lock && navigator.wakeLock && document.visibilityState === "visible") {
+          const l = await navigator.wakeLock.request("screen");
+          if (dead) { l.release().catch(() => {}); return; }
+          lock = l;
+          l.addEventListener("release", () => { if (lock === l) lock = null; });
+        }
+      } catch (e) {}
+    };
+    const wake = () => {
+      if (document.visibilityState !== "visible") return;
+      hold();
+      try {
+        const raw = CTX().rawContext;
+        if (raw && raw.state !== "running" && raw.resume) raw.resume().catch(() => {});
+      } catch (e) {}
+    };
+    hold();
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      dead = true;
+      document.removeEventListener("visibilitychange", wake);
+      try { lock && lock.release().catch(() => {}); } catch (e) {}
+    };
+  }, [running]);
+
+  /* 版面の寸法が変わったらキャンバスを合わせ直す */
+  useEffect(() => { fitRef.current(); }, [panelH, wide, U]);
+
+  /* 音量 */
+  useEffect(() => {
+    try { window.localStorage.setItem("satie.vol", String(vol)); } catch (e) {}
+    const o = outRef.current;
+    if (o) { try { o.gain.rampTo(volGain(vol), 0.06); } catch (e) {} }
+  }, [vol]);
+
+  const toggleFull = () => {
+    try {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    } catch (e) {}
+  };
+
+  /* 軽量モードの切り替え。音声コンテキストの設定は作り直せないので読み込み直す */
+  const togglePerf = () => {
+    try {
+      window.localStorage.setItem("satie.perf", PERF.lite ? "full" : "lite");
+      const u = new URL(window.location.href);
+      u.searchParams.delete("perf");
+      window.location.replace(u.toString());
+    } catch (e) {}
+  };
 
   /* 書き出し */
   const exportMidi = () => {
@@ -2068,73 +2300,48 @@ export default function SatieInfinity() {
     btn: (on) => ({ background: on ? C.gold : "transparent", color: on ? C.ink : C.text,
       border: `1px solid ${on ? C.gold : "rgba(184,147,74,0.4)"}`, padding: "7px 13px",
       fontFamily: "'Cormorant Garamond', serif", fontSize: 15, letterSpacing: "0.06em",
-      cursor: "pointer", borderRadius: 1 }),
+      cursor: "pointer", borderRadius: 1, touchAction: "manipulation",
+      ...(PERF.touch ? { padding: "10px 15px" } : null) }),
     big: { background: C.red, color: C.paper, border: "none", padding: "13px 34px", fontSize: 19,
       letterSpacing: "0.2em", cursor: "pointer", fontFamily: "'Cormorant Garamond', serif", borderRadius: 1 },
     card: { border: "1px solid rgba(184,147,74,0.22)", padding: "14px 16px", background: "rgba(255,255,255,0.02)" },
   };
 
-  return (
-    <div style={S.wrap}>
-      <div style={S.inner}>
-        <header>
-          <h1 style={S.h1}>SATIE <span style={{ color: C.gold }}>∞</span></h1>
-          <div style={S.sub}>無限サティ機関 — Machine infinie d'après Erik Satie · {ENGINE_KEYS.length} styles</div>
+  /* 文字と操作類だけを拡大する。キャンバスは自前で解像度を合わせるので含めない */
+  const Z = U > 1 ? { zoom: U } : null;
+  const dirBlock = (
+    <div style={wide ? { flex: 1, minWidth: 0, textAlign: "right" } : { minHeight: 62, marginBottom: 14 }}>
+      <div style={{ fontFamily: "'Petit Formal Script', cursive", color: C.red, fontSize: wide ? 22 : 25, lineHeight: 1.35,
+        ...(wide ? { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } : null) }}>
+        {dir.fr || "—"}
+      </div>
+      <div style={{ fontSize: 15, color: C.mute, marginTop: 2 }}>{dir.ja}</div>
+    </div>
+  );
+  const head = wide ? (
+    <div style={Z}>
+      <div style={{ display: "flex", alignItems: "flex-end", gap: 28, minHeight: 64 }}>
+        <header style={{ flex: "none" }}>
+          <h1 style={{ ...S.h1, fontSize: 36 }}>SATIE <span style={{ color: C.gold }}>∞</span></h1>
+          <div style={{ ...S.sub, marginTop: 4 }}>無限サティ機関 · {ENGINE_KEYS.length} styles</div>
         </header>
-        <div style={S.rule} />
-
-        {/* 演奏指示（赤インク） */}
-        <div style={{ minHeight: 62, marginBottom: 14 }}>
-          <div style={{ fontFamily: "'Petit Formal Script', cursive", color: C.red, fontSize: 25, lineHeight: 1.35 }}>
-            {dir.fr || "—"}
-          </div>
-          <div style={{ fontSize: 15, color: C.mute, marginTop: 2 }}>{dir.ja}</div>
-        </div>
-
-        {/* 譜面 → 落下レーン → 鍵盤。ひと続きのパネル */}
-        <canvas ref={canvasRef} style={{ width: "100%", height: PANEL_H, display: "block",
-          boxShadow: "0 8px 34px rgba(0,0,0,0.55)", border: `1px solid ${C.sepia}` }} />
-        <div style={{ ...S.lab, marginTop: 7, display: "flex", justifyContent: "space-between",
-          alignItems: "center", gap: 12 }}>
-          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <button onClick={() => setNotation((v) => (v === "staff" ? "roll" : "staff"))}
-              style={{ ...S.lab, background: "none", border: `1px solid rgba(184,147,74,0.4)`,
-                color: C.gold, cursor: "pointer", padding: "3px 9px", letterSpacing: "0.18em" }}>
-              {notation === "staff" ? "五線譜" : "ピアノロール"}
-            </button>
-            <span>
-              {notation === "staff"
-                ? "赤線＝現在。音符は鳴る2秒前に譜面を離れ、鳴る瞬間に自分の鍵へ着く"
-                : "赤線＝現在。音符は鳴る2秒前に帯を離れ、鳴る瞬間に自分の鍵へ着く"}
-              <span style={{ color: KEY_ON.R }}> ■</span> 右手
-              <span style={{ color: KEY_ON.L }}> ■</span> 左手
-            </span>
-          </span>
-          <span style={{ whiteSpace: "nowrap" }}>
-            <span style={{ color: C.gold }}>{source}</span>
-            <button onClick={retrySalamander} title="Salamanderを読み直す"
-              style={{ ...S.lab, background: "none", border: "none", color: C.mute,
-                cursor: "pointer", padding: "0 0 0 10px", letterSpacing: "0.22em" }}>
-              ↻ 読み直す
-            </button>
-          </span>
-        </div>
-
-        {/* 操作 */}
-        <div style={{ display: "flex", alignItems: "center", gap: 14, margin: "22px 0 18px", flexWrap: "wrap" }}>
-          <button style={S.big} onClick={running ? stop : start}>
-            {running ? "止める" : "はじめる"}
-          </button>
-          <button style={S.btn(autoMode && !scoreOn)}
-            onClick={() => { leaveScore(); setAutoMode(true); }}>家具の音楽（自動漂流）</button>
-          {ENGINE_KEYS.map((k) => (
-            <button key={k} style={S.btn(!autoMode && !scoreOn && engine === k)}
-              onClick={() => { leaveScore(); setAutoMode(false); setEngine(k); }}>{ENGINES[k].ja}</button>
-          ))}
-        </div>
-
-        {/* 実際の楽譜 */}
-        <div style={{ ...S.card, marginBottom: 18,
+        {dirBlock}
+      </div>
+      <div style={{ ...S.rule, margin: "12px 0 14px" }} />
+    </div>
+  ) : (
+    <>
+      <header>
+        <h1 style={S.h1}>SATIE <span style={{ color: C.gold }}>∞</span></h1>
+        <div style={S.sub}>無限サティ機関 — Machine infinie d'après Erik Satie · {ENGINE_KEYS.length} styles</div>
+      </header>
+      <div style={S.rule} />
+      {/* 演奏指示（赤インク） */}
+      {dirBlock}
+    </>
+  );
+  const scoresCard = (
+        <div style={{ ...S.card, marginBottom: wide ? 0 : 18,
           borderColor: drag ? C.gold : "rgba(184,147,74,0.22)",
           background: drag ? "rgba(184,147,74,0.08)" : "rgba(255,255,255,0.02)" }}
           onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
@@ -2155,7 +2362,7 @@ export default function SatieInfinity() {
             ))}
             <label style={{ ...S.btn(false), display: "inline-block" }}>
               MIDIを開く…
-              <input type="file" accept=".mid,.midi,audio/midi" style={{ display: "none" }}
+              <input type="file" accept=".mid,.midi,audio/midi,audio/mid,audio/x-midi,audio/sp-midi" style={{ display: "none" }}
                 onChange={(e) => { onFile(e.target.files[0]); e.target.value = ""; }} />
             </label>
             <span style={{ width: 1, height: 22, background: "rgba(184,147,74,0.3)", margin: "0 4px" }} />
@@ -2178,10 +2385,12 @@ export default function SatieInfinity() {
               : "同梱の3曲は Mutopia Project のパブリックドメイン版（浄書 Evin Robertson）。手元のMIDIはここへ落とすか「MIDIを開く」から。"}
           </div>
         </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18 }}>
+  );
+  const settingsCard = (
           <div style={S.card}>
             <div style={{ ...S.lab, marginBottom: 12 }}>調整 — Réglages</div>
+            <Slider label="音量" val={vol} set={setVol} min={0} max={100} step={1}
+              fmt={(v) => (v <= 0 ? "消音" : v + " %")} />
             <Slider label="速度" val={tempo} set={setTempo} min={34} max={104} step={1} fmt={(v) => v + " BPM"} />
             <Slider label="ルバート" val={rubato} set={setRubato} min={0} max={1.6} step={0.05} fmt={(v) => v.toFixed(2)} />
             <Slider label="奇矯度" val={oddity} set={setOddity} min={0} max={1.5} step={0.05} fmt={(v) => v.toFixed(2)} />
@@ -2201,9 +2410,18 @@ export default function SatieInfinity() {
                   : `録画（${recFormat ? recFormat.label : "非対応"}）`}
               </button>
               <button style={S.btn(false)} onClick={sunoPrompt}>Suno文をコピー</button>
+              <button style={S.btn(PERF.lite)} onClick={togglePerf}
+                title="音声バッファを大きく取り、描画を軽くする。切り替えると読み込み直す">
+                軽量モード {PERF.lite ? "入" : "切"}
+              </button>
+            </div>
+            <div style={{ ...S.lab, marginTop: 9, textTransform: "none", letterSpacing: "0.06em", lineHeight: 1.7 }}>
+              {PERF.lite ? "軽量モード：音切れを防ぐため音声バッファを大きく取っている。" : "標準モード。音が割れる・途切れる端末では軽量モードに。"}
+              {gfx > 0 && ` 描画が追いつかないため${gfx > 1 ? "30fps・等倍" : "30fps"}に落とした。`}
             </div>
           </div>
-
+  );
+  const analysisCard = (
           <div style={S.card}>
             <div style={{ ...S.lab, marginBottom: 12 }}>いま鳴っているもの — Analyse</div>
             <div style={{ fontSize: 26, fontWeight: 300, color: C.paper, letterSpacing: "0.05em" }}>
@@ -2248,6 +2466,74 @@ export default function SatieInfinity() {
               </div>
             )}
           </div>
+  );
+
+  return (
+    <div style={{ ...S.wrap, ...(wide ? { padding: "16px 24px 24px" } : null) }}>
+      <div style={wide ? { maxWidth: 2600, margin: "0 auto" } : S.inner}>
+        <div style={wide ? { display: "grid", gridTemplateColumns: `minmax(0, 1fr) ${Math.round(SIDE_W * U)}px`,
+          gap: 22, alignItems: "start" } : null}>
+          <div style={{ minWidth: 0 }}>
+            {head}
+            {/* 譜面 → 落下レーン → 鍵盤。ひと続きのパネル */}
+        <canvas ref={canvasRef} style={{ width: "100%", height: panelH, display: "block",
+          boxShadow: "0 8px 34px rgba(0,0,0,0.55)", border: `1px solid ${C.sepia}` }} />
+            <div style={Z}>
+        <div style={{ ...S.lab, marginTop: 7, display: "flex", justifyContent: "space-between",
+          alignItems: "center", gap: 12 }}>
+          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button onClick={() => setNotation((v) => (v === "staff" ? "roll" : "staff"))}
+              style={{ ...S.lab, background: "none", border: `1px solid rgba(184,147,74,0.4)`,
+                color: C.gold, cursor: "pointer", padding: "3px 9px", letterSpacing: "0.18em" }}>
+              {notation === "staff" ? "五線譜" : "ピアノロール"}
+            </button>
+            <span>
+              {notation === "staff"
+                ? "赤線＝現在。音符は鳴る2秒前に譜面を離れ、鳴る瞬間に自分の鍵へ着く"
+                : "赤線＝現在。音符は鳴る2秒前に帯を離れ、鳴る瞬間に自分の鍵へ着く"}
+              <span style={{ color: KEY_ON.R }}> ■</span> 右手
+              <span style={{ color: KEY_ON.L }}> ■</span> 左手
+            </span>
+          </span>
+          <span style={{ whiteSpace: "nowrap" }}>
+            <span style={{ color: C.gold }}>{source}</span>
+            <button onClick={retrySalamander} title="Salamanderを読み直す"
+              style={{ ...S.lab, background: "none", border: "none", color: C.mute,
+                cursor: "pointer", padding: "0 0 0 10px", letterSpacing: "0.22em" }}>
+              ↻ 読み直す
+            </button>
+          </span>
+        </div>
+        {/* 操作 */}
+        <div style={{ display: "flex", alignItems: "center", gap: 14, margin: wide ? "16px 0 0" : "22px 0 18px", flexWrap: "wrap" }}>
+          <button style={S.big} onClick={running ? stop : start}>
+            {running ? "止める" : "はじめる"}
+          </button>
+          <button style={S.btn(autoMode && !scoreOn)}
+            onClick={() => { leaveScore(); setAutoMode(true); }}>家具の音楽（自動漂流）</button>
+          {ENGINE_KEYS.map((k) => (
+            <button key={k} style={S.btn(!autoMode && !scoreOn && engine === k)}
+              onClick={() => { leaveScore(); setAutoMode(false); setEngine(k); }}>{ENGINES[k].ja}</button>
+          ))}
+          <button style={{ ...S.btn(false), marginLeft: "auto" }} onClick={toggleFull}>全画面</button>
+        </div>
+            </div>
+          </div>
+          {wide ? (
+            <div style={{ ...Z, display: "flex", flexDirection: "column", gap: 16 }}>
+              {analysisCard}
+              {settingsCard}
+              {scoresCard}
+            </div>
+          ) : (
+            <div>
+              {scoresCard}
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 18 }}>
+                {settingsCard}
+                {analysisCard}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 録画用の版面。画面には出さず、ここを録る */}

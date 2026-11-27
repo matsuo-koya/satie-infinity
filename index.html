@@ -10,6 +10,9 @@
     <title>SATIE ∞ — 無限サティ機関</title>
     <style>
       html, body, #root { height: 100%; margin: 0; background: #171326; }
+      /* タッチ端末向け：ダブルタップ拡大の待ちをなくし、引っ張って再読み込み（＝演奏が止まる）を防ぐ */
+      html { touch-action: manipulation; -webkit-text-size-adjust: 100%; }
+      body { overscroll-behavior-y: contain; -webkit-tap-highlight-color: transparent; }
     </style>
   </head>
   <body>
