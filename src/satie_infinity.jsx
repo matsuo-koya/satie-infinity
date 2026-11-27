@@ -25,24 +25,33 @@ export const PERF = (() => {
     if (force !== "lite" && force !== "full") force = null;
   } catch (e) {}
   const ua = navigator.userAgent || "", plat = navigator.platform || "";
-  const touch = (navigator.maxTouchPoints || 0) > 0;
+  let coarse = false;
+  try { coarse = window.matchMedia("(any-pointer: coarse)").matches; } catch (e) {}
+  const touch = (navigator.maxTouchPoints || 0) > 0 || coarse;
   const mobileUA = /Android|iPhone|iPad|iPod/i.test(ua);
   const touchDesktopUA = touch && (/Linux/i.test(plat) || /Mac/i.test(plat)) && !/CrOS/.test(ua);
   const weak = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
   const auto = mobileUA || touchDesktopUA || weak;
-  return { lite: force ? force === "lite" : auto, auto, touch };
+  return { lite: force ? force === "lite" : auto, auto, touch, forced: force,
+    why: `${mobileUA ? "携帯UA" : touchDesktopUA ? "タッチ" : weak ? "非力" : "該当なし"}/touch${navigator.maxTouchPoints || 0}/${plat}/${navigator.hardwareConcurrency || "?"}核` };
 })();
 /* 軽量モードの描画は30fpsから始める。音声と同じCPUを取り合うので、まず音を優先する */
 const FPS_PREF = (() => { try { return window.localStorage.getItem("satie.fps"); } catch (e) { return null; } })();
 const DPR_CAP = PERF.lite ? 1.5 : 2;          /* 画素数を抑える。1080pパネルなら実質そのまま */
 const TAIL_N = PERF.lite ? 6 : 10;            /* 落下する音の尾の分割数 */
 const CORE_WAIT = PERF.lite ? 15000 : 2500;   /* 合成音に落とす前にSalamanderを待つ時間 */
+/* 音声バッファの大きさ（秒）。実機では "playback" でも21msしか取られなかったので、数値で求める。
+   ?lat=0.3 のように変えて試せる */
+const LAT_HINT = (() => {
+  try { const v = parseFloat(new URLSearchParams(window.location.search).get("lat")); if (v > 0 && v <= 1) return v; } catch (e) {}
+  return 0.2;
+})();
 if (PERF.lite) {
   try {
     /* Tone は読み込まれた時点で既定のコンテキストを作っている。差し替えたら
        古いほうは閉じる（開いたままだと音声スレッドが2本走り続ける） */
     const old = Tone.getContext();
-    Tone.setContext(new Tone.Context({ latencyHint: "playback", lookAhead: 0.3 }));
+    Tone.setContext(new Tone.Context({ latencyHint: LAT_HINT, lookAhead: 0.3 }));
     try { old.dispose(); } catch (e) {}
   } catch (e) { console.warn("[satie] 音声コンテキストを軽量設定にできず:", e); }
 }
@@ -931,6 +940,9 @@ const SAL_CORE = ["C2","F#2","C3","F#3","C4","F#4","C5","F#5","C6","A6"];
 const SAL_URL = (key) => key.replace("#", "s") + ".mp3";
 
 const SAL_SOURCES = [
+  /* 軽量モードは残響つきを先に試す。届かなければ素のサンプル＋その場の残響に戻る */
+  ...(PERF.lite ? [{ id: "local-rev", label: "同梱・残響つき", baked: true,
+    baseUrl: import.meta.env.BASE_URL + "salamander-rev/" }] : []),
   { id: "local", label: "同梱", baseUrl: import.meta.env.BASE_URL + "salamander/" },
   { id: "cdn", label: "CDN", baseUrl: "https://tonejs.github.io/audio/salamander/" },
 ];
@@ -941,14 +953,14 @@ const SAL_SOURCES = [
    そこで数秒ぶんの音符を裏で1本の波形に合成しておき、本番ではそれを流すだけにする。
    再生時の負荷は和音の厚みに依らず一定になる。
    合成の中身は Tone.Sampler と同じ（最寄りのサンプルを移調、指数的な離鍵）。
-   残響（3.6秒の畳み込み）も同じ理由で合成の中に入れる。単音でも途切れるのは、
-   これが鳴っている間ずっと音声スレッドを占めるため。音色と音量は再生側で掛けるので、
-   演奏指示はそのまま効く */
+   残響（3.6秒の畳み込み）は、この種の端末では再生中に回しても、先回しの合成に入れても
+   間に合わない（実機で合成が毎回遅れ、音が出なかった）。そこで同じ残響をあらかじめ掛けた
+   サンプル（public/salamander-rev/、scripts/bake-reverb.mjs で作る）を使い、
+   端末では残響を一切計算しない。音色と音量は再生側で掛けるので、演奏指示はそのまま効く */
 const REV_WET = 0.3;
-const REV_DRY_G = Math.cos(REV_WET * Math.PI / 2), REV_WET_G = Math.sin(REV_WET * Math.PI / 2);
 const PRE_CH = 4;                              /* 何秒ずつまとめて合成するか */
 const PRE_LOOK = 9;                            /* 先読み。合成の時間を見込んで長めに */
-const SAL_REL = 1.8;                           /* 離鍵の長さ（Sampler の release） */
+const SAL_REL = 2.4;                           /* 離鍵の長さ。残響の尾を切り落とさないよう、素のサンプル（1.8）より長め */
 const SAL_REL_TC = Math.log(SAL_REL + 1) / Math.log(200);   /* Tone の指数フェードと同じ時定数 */
 const NOTE_MIDI = (key) => {
   const m = /^([A-G])(#?)(-?\d+)$/.exec(key);
@@ -1214,7 +1226,7 @@ export default function SatieInfinity() {
   const govRef = useRef({ level: PERF.lite && FPS_PREF !== "60" ? 1 : 0, fps: 0, fc: 0, ft: 0, last: 0, lastRec: 0, pruned: 0, sum: 0, n: 0, slow: 0, liveAt: 0, live: false });
   const latRef = useRef({ v: 0, at: -1e9 });
   /* 先回し合成の状態。bufs＝素のサンプル、pend＝まだ合成していない音、live＝再生中の波形 */
-  const preRef = useRef({ bufs: new Map(), ir: null, pend: [], nextB: PRE_CH, gen: 0, chain: Promise.resolve(),
+  const preRef = useRef({ bufs: new Map(), baked: false, lateRun: 0, pend: [], nextB: PRE_CH, gen: 0, chain: Promise.resolve(),
     live: new Set(), chunks: 0, late: 0, ms: 0, sec: 0 });
   const inRef = useRef(null);
   const [diag, setDiag] = useState("");
@@ -1300,12 +1312,10 @@ export default function SatieInfinity() {
     const rev = new Tone.Reverb({ decay: 3.6, preDelay: 0.02, wet: REV_WET });
     if (rev.ready) { try { await rev.ready; } catch (e) {} }
     const filt = new Tone.Filter({ type: "lowpass", frequency: 4800, rolloff: -12, Q: 0.4 });
-    /* 軽量モードでは残響を先回し合成に含めるので、再生側は 波形 → 音色 → 音量 だけ。
-       サンプルが揃う前の合成音だけが、ここの残響を通る */
-    if (PERF.lite) {
-      rev.connect(filt); filt.connect(master);
-      try { preRef.current.ir = rev._convolver.buffer || null; } catch (e) {}
-    } else { filt.connect(rev); rev.connect(master); }
+    /* 軽量モードの本線は残響つきサンプルなので、残響を通さず 波形 → 音色 → 音量 だけ。
+       合成音と素のサンプル（残響つきが届かなかったとき）だけが、ここの残響を通る */
+    if (PERF.lite) { rev.connect(filt); filt.connect(master); }
+    else { filt.connect(rev); rev.connect(master); }
     const entry = PERF.lite ? rev : filt;
     /* 音量つまみ。演奏指示が動かす master とは別に、出口で掛ける */
     const out = new Tone.Gain(volGain(volRef.current));
@@ -1357,13 +1367,17 @@ export default function SatieInfinity() {
 
           /* 中核だけ先に待つ */
           const core = {};
-          const keep = (k, b) => { try { const ab = b.get(); if (ab) preRef.current.bufs.set(NOTE_MIDI(k), ab); } catch (e) {} };
+          const P = preRef.current;
+          P.bufs = new Map(); P.baked = false;
+          const keep = (k, b) => { if (!src.baked) return; try { const ab = b.get(); if (ab) P.bufs.set(NOTE_MIDI(k), ab); } catch (e) {} };
           await Promise.all(SAL_CORE.map(async (k) => { core[k] = await loadBuf(src.baseUrl, k); bump(); }));
           SAL_CORE.forEach((k) => keep(k, core[k]));
+          P.baked = !!src.baked;
           if (!alive()) return;
 
-          const sampler = new Tone.Sampler({ urls: core, release: 1.8, curve: "exponential" });
-          sampler.connect(filt);
+          const sampler = new Tone.Sampler({ urls: core, release: src.baked ? SAL_REL : 1.8, curve: "exponential" });
+          /* 残響つきは残響を飛ばして音色へ直結する */
+          sampler.connect(src.baked && filtRef.current ? filtRef.current : filt);
           const prev = sampRef.current;
           sampRef.current = sampler;             /* ここから実音がSalamanderに変わる */
           salamanderRef.current = sampler;
@@ -1417,8 +1431,17 @@ export default function SatieInfinity() {
   }, [buildChain, buildFelt, loadSalamander]);
 
   /* 先回し合成を使えるか。サンプルが揃うまでは従来どおり1音ずつ鳴らす */
-  const preOn = () => PERF.lite && typeof OfflineAudioContext !== "undefined"
-    && preRef.current.bufs.size >= SAL_CORE.length && !!preRef.current.ir && !!filtRef.current;
+  const preOn = () => PERF.lite && !preRef.current.failed && typeof OfflineAudioContext !== "undefined"
+    && preRef.current.baked && preRef.current.bufs.size >= SAL_CORE.length && !!filtRef.current;
+  /* 従来の発音。先回し合成が使えないとき、失敗したときの受け皿 */
+  const liveNote = (e) => {
+    const tr = T();
+    if (e.t < tr.seconds + 0.05) return;
+    tr.schedule((time) => {
+      const samp = sampRef.current; if (!samp) return;
+      try { samp.triggerAttackRelease(midiName(e.midi), e.dur, time, e.vel); } catch (err) {}
+    }, e.t);
+  };
 
   /* 音符のまとまりを1本の波形に合成し、鳴るべき時刻に流す */
   const renderChunk = useCallback(async (ev, gen) => {
@@ -1427,12 +1450,7 @@ export default function SatieInfinity() {
     for (const e of ev) { t0 = Math.min(t0, e.t); t1 = Math.max(t1, e.t + e.dur + SAL_REL); }
     const origin = t0 - 0.02;
     const began = performance.now();
-    const off = new OfflineAudioContext(2, Math.ceil((t1 - origin + 0.05 + P.ir.duration) * sr), sr);
-    /* 残響。Tone.Reverb と同じ応答・同じ混ぜ具合（等パワーで wet 0.3） */
-    const bus = off.createGain(), dry = off.createGain(), wet = off.createGain(), conv = off.createConvolver();
-    dry.gain.value = REV_DRY_G; wet.gain.value = REV_WET_G; conv.buffer = P.ir;
-    bus.connect(dry); dry.connect(off.destination);
-    bus.connect(conv); conv.connect(wet); wet.connect(off.destination);
+    const off = new OfflineAudioContext(2, Math.ceil((t1 - origin + 0.05) * sr), sr);
     for (const e of ev) {
       const smp = closestSample(P.bufs, e.midi);
       if (!smp) continue;
@@ -1441,7 +1459,7 @@ export default function SatieInfinity() {
       src.buffer = smp.buf; src.playbackRate.value = smp.rate;
       g.gain.setValueAtTime(e.vel, at);
       g.gain.setTargetAtTime(0, at + e.dur, SAL_REL_TC);
-      src.connect(g); g.connect(bus);
+      src.connect(g); g.connect(off.destination);
       src.start(at); src.stop(at + e.dur + SAL_REL);
     }
     const buf = await off.startRendering();
@@ -1457,7 +1475,14 @@ export default function SatieInfinity() {
     };
     const tr = T(), late = tr.seconds - origin;
     if (late < -0.05) tr.schedule((time) => play(time, 0), origin);
-    else { P.late++; play(CTX().now(), Math.max(0, late)); }   /* 合成が遅れたら、途中から合流する */
+    else {
+      /* 合成が遅れたら途中から合流する。続くようなら、この端末では先回しが成り立たない */
+      P.late++; P.lateRun++;
+      if (late < buf.duration - 0.3) play(CTX().now(), Math.max(0, late));
+      if (P.lateRun >= 3) throw new Error("合成が再生に追いつかない");
+      return;
+    }
+    P.lateRun = 0;
   }, []);
 
   /* horizon より前の音はもう増えない。区切りを越えたぶんから順に合成へ回す */
@@ -1471,14 +1496,20 @@ export default function SatieInfinity() {
       if (!ev.length) continue;
       const gen = P.gen;
       /* 1つずつ順に。同時に走らせるとCPUを取り合って、かえって遅れる */
-      P.chain = P.chain.then(() => (gen === P.gen ? renderChunk(ev, gen) : null))
-        .catch((e) => console.warn("[satie] 先回し合成に失敗:", e));
+      P.chain = P.chain.then(() => (gen === P.gen && !P.failed ? renderChunk(ev, gen) : null))
+        .catch((e) => {
+          /* 合成できない端末では黙り込まず、従来の発音に戻す */
+          console.warn("[satie] 先回し合成に失敗:", e);
+          P.failed = true; P.why = "合成に失敗: " + (e && e.message);
+          if (gen !== P.gen) return;
+          ev.forEach(liveNote); P.pend.forEach(liveNote); P.pend = [];
+        });
     }
   }, [renderChunk]);
   if (typeof window !== "undefined" && window.__satie) window.__satie.pre = preRef.current;
   const resetPre = () => {
     const P = preRef.current;
-    P.gen++; P.pend = []; P.nextB = PRE_CH;
+    P.gen++; P.pend = []; P.nextB = PRE_CH; P.lateRun = 0;
     P.live.forEach((src) => { try { src.stop(); } catch (e) {} });
     P.live.clear();
   };
@@ -1704,7 +1735,9 @@ export default function SatieInfinity() {
         `${nat.sampleRate}Hz`,
         `バッファ${ms(nat.baseLatency)}ms`,
         `出力遅延${ms(nat.outputLatency)}ms`,
-        P.chunks ? `先回し合成${P.chunks}回・1秒ぶんに${(P.ms / Math.max(0.1, P.sec)).toFixed(1)}ms・遅れ${P.late}回` : "先回し合成なし（1音ずつ発音）",
+        `軽量${PERF.lite ? "入" : "切"}（${PERF.forced ? "手動" : "自動"}・${PERF.why}）`,
+        P.chunks ? `先回し合成${P.chunks}回・1秒ぶんに${(P.ms / Math.max(0.1, P.sec)).toFixed(1)}ms・遅れ${P.late}回`
+          : `先回し合成なし（残響つきサンプル${P.baked ? P.bufs.size : "なし"}${P.why ? "・" + P.why : ""}）`,
         `再生中の波形${P.live.size}`,
         `描画${g.fps || "—"}fps`,
       ].join(" · "));

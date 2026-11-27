@@ -1,0 +1,8 @@
+Salamander Grand Piano — V3（残響つき）
+Yamaha C5 の録音を Alexander Holm 氏が制作。
+ライセンス: Creative Commons Attribution 3.0 (CC-BY 3.0)
+https://archive.org/details/SalamanderGrandPianoV3
+
+public/salamander/ の mp3 に、アプリと同じ残響（減衰3.6秒・wet 0.3）を
+あらかじめ掛けて作った改変版。非力な端末で、残響の計算を省くために使う。
+作り直すには: npm run bake:reverb
