@@ -933,6 +933,30 @@ const SAL_SOURCES = [
   { id: "cdn", label: "CDN", baseUrl: "https://tonejs.github.io/audio/salamander/" },
 ];
 
+/* ─── 先回し合成（軽量モード） ───────────────────────────────
+   1音ごとに音源ノードを立てて鳴らすと、和音が重なった瞬間に音声スレッドが
+   締め切りに間に合わず、プチプチと途切れる（非力な端末）。
+   そこで数秒ぶんの音符を裏で1本の波形に合成しておき、本番ではそれを流すだけにする。
+   再生時の負荷は和音の厚みに依らず一定になる。
+   合成の中身は Tone.Sampler と同じ（最寄りのサンプルを移調、指数的な離鍵）。
+   残響・音色・音量は従来どおり再生側の経路で掛けるので、演奏指示もそのまま効く */
+const PRE_CH = 4;                              /* 何秒ずつまとめて合成するか */
+const PRE_LOOK = 9;                            /* 先読み。合成の時間を見込んで長めに */
+const SAL_REL = 1.8;                           /* 離鍵の長さ（Sampler の release） */
+const SAL_REL_TC = Math.log(SAL_REL + 1) / Math.log(200);   /* Tone の指数フェードと同じ時定数 */
+const NOTE_MIDI = (key) => {
+  const m = /^([A-G])(#?)(-?\d+)$/.exec(key);
+  return m ? LETTER_PC[(m[1].charCodeAt(0) - 60) % 7] + (m[2] ? 1 : 0) + (parseInt(m[3], 10) + 1) * 12 : -1;
+};
+/* 最寄りのサンプル。Sampler と同じく、同距離なら高いほうを採って下げる */
+function closestSample(bufs, midi) {
+  for (let d = 0; d < 96; d++) {
+    if (bufs.has(midi + d)) return { buf: bufs.get(midi + d), rate: Math.pow(2, -d / 12) };
+    if (bufs.has(midi - d)) return { buf: bufs.get(midi - d), rate: Math.pow(2, d / 12) };
+  }
+  return null;
+}
+
 /* 1音ぶんの読み込み。失敗は例外で上に返す */
 const loadBuf = (baseUrl, key) => new Tone.ToneAudioBuffer().load(baseUrl + SAL_URL(key));
 
@@ -1183,6 +1207,8 @@ export default function SatieInfinity() {
   /* 描画の調速。level 0＝毎フレーム / 1＝30fps / 2＝30fps＋等倍 */
   const govRef = useRef({ level: 0, last: 0, lastRec: 0, pruned: 0, sum: 0, n: 0, slow: 0, liveAt: 0, live: false });
   const latRef = useRef({ v: 0, at: -1e9 });
+  /* 先回し合成の状態。bufs＝素のサンプル、pend＝まだ合成していない音、live＝再生中の波形 */
+  const preRef = useRef({ bufs: new Map(), pend: [], nextB: PRE_CH, gen: 0, chain: Promise.resolve(), live: new Set(), chunks: 0, late: 0 });
   const fitRef = useRef(() => {});
   const [gfx, setGfx] = useState(0);
   const notationRef = useRef(notation);
@@ -1193,6 +1219,7 @@ export default function SatieInfinity() {
   cfg.current = { tempo, rubato, oddity, engine, autoMode };
   /* 描画ループはRAF側にいるので、表示中の値をrefに写して渡す */
   const hudRef = useRef({});
+  if (typeof window !== "undefined") window.__satie = { perf: PERF, pre: null };
   hudRef.current = { dir, info, score, source };
 
   const mus = useRef({
@@ -1315,7 +1342,9 @@ export default function SatieInfinity() {
 
           /* 中核だけ先に待つ */
           const core = {};
+          const keep = (k, b) => { try { const ab = b.get(); if (ab) preRef.current.bufs.set(NOTE_MIDI(k), ab); } catch (e) {} };
           await Promise.all(SAL_CORE.map(async (k) => { core[k] = await loadBuf(src.baseUrl, k); bump(); }));
+          SAL_CORE.forEach((k) => keep(k, core[k]));
           if (!alive()) return;
 
           const sampler = new Tone.Sampler({ urls: core, release: 1.8, curve: "exponential" });
@@ -1331,7 +1360,7 @@ export default function SatieInfinity() {
           await Promise.all(rest.map(async (k) => {
             const buf = await loadBuf(src.baseUrl, k);
             if (!alive() || sampRef.current !== sampler) return;
-            sampler.add(k, buf);
+            sampler.add(k, buf); keep(k, buf);
             bump();
           }));
           if (!alive()) return;
@@ -1372,23 +1401,88 @@ export default function SatieInfinity() {
     loadSalamander(filt);
   }, [buildChain, buildFelt, loadSalamander]);
 
+  /* 先回し合成を使えるか。サンプルが揃うまでは従来どおり1音ずつ鳴らす */
+  const preOn = () => PERF.lite && typeof OfflineAudioContext !== "undefined"
+    && preRef.current.bufs.size >= SAL_CORE.length && !!filtRef.current;
+
+  /* 音符のまとまりを1本の波形に合成し、鳴るべき時刻に流す */
+  const renderChunk = useCallback(async (ev, gen) => {
+    const P = preRef.current, sr = CTX().rawContext.sampleRate;
+    let t0 = Infinity, t1 = 0;
+    for (const e of ev) { t0 = Math.min(t0, e.t); t1 = Math.max(t1, e.t + e.dur + SAL_REL); }
+    const origin = t0 - 0.02;
+    const off = new OfflineAudioContext(2, Math.ceil((t1 - origin + 0.05) * sr), sr);
+    for (const e of ev) {
+      const smp = closestSample(P.bufs, e.midi);
+      if (!smp) continue;
+      const at = e.t - origin;
+      const src = off.createBufferSource(), g = off.createGain();
+      src.buffer = smp.buf; src.playbackRate.value = smp.rate;
+      g.gain.setValueAtTime(e.vel, at);
+      g.gain.setTargetAtTime(0, at + e.dur, SAL_REL_TC);
+      src.connect(g); g.connect(off.destination);
+      src.start(at); src.stop(at + e.dur + SAL_REL);
+    }
+    const buf = await off.startRendering();
+    if (gen !== P.gen || !filtRef.current) return;
+    P.chunks++;
+    const play = (time, offset) => {
+      if (gen !== P.gen) return;
+      const src = new Tone.ToneBufferSource({ url: buf, fadeIn: offset > 0 ? 0.02 : 0, fadeOut: 0.08 });
+      src.connect(filtRef.current);
+      src.onended = () => { P.live.delete(src); try { src.dispose(); } catch (e) {} };
+      P.live.add(src);
+      src.start(time, offset);
+    };
+    const tr = T(), late = tr.seconds - origin;
+    if (late < -0.05) tr.schedule((time) => play(time, 0), origin);
+    else { P.late++; play(CTX().now(), Math.max(0, late)); }   /* 合成が遅れたら、途中から合流する */
+  }, []);
+
+  /* horizon より前の音はもう増えない。区切りを越えたぶんから順に合成へ回す */
+  const flushPre = useCallback((horizon) => {
+    const P = preRef.current;
+    while (horizon >= P.nextB + 0.25) {
+      const b = P.nextB; P.nextB += PRE_CH;
+      const ev = [], rest = [];
+      for (const e of P.pend) (e.t < b ? ev : rest).push(e);
+      P.pend = rest;
+      if (!ev.length) continue;
+      const gen = P.gen;
+      /* 1つずつ順に。同時に走らせるとCPUを取り合って、かえって遅れる */
+      P.chain = P.chain.then(() => (gen === P.gen ? renderChunk(ev, gen) : null))
+        .catch((e) => console.warn("[satie] 先回し合成に失敗:", e));
+    }
+  }, [renderChunk]);
+  if (typeof window !== "undefined" && window.__satie) window.__satie.pre = preRef.current;
+  const resetPre = () => {
+    const P = preRef.current;
+    P.gen++; P.pend = []; P.nextB = PRE_CH;
+    P.live.forEach((src) => { try { src.stop(); } catch (e) {} });
+    P.live.clear();
+  };
+
   /* 生成＋先読みスケジュール */
   const tick = useCallback(() => {
     const t = T(), m = mus.current, c = cfg.current;
     m.tempo = c.tempo;
+    const pre = preOn(), LOOK = pre ? PRE_LOOK : 6;
+    const send = (at, midi, dur, vel) =>
+      preRef.current.pend.push({ t: at, midi, dur, vel: clamp(vel, 0.04, 0.95) });
 
     /* 楽譜モード。書かれた音をそのまま先読み窓へ送る */
     const sc = scoreRef.current;
     if (sc) {
       let g = 0;
-      while (sc.i < sc.notes.length && sc.t0 + sc.notes[sc.i].t < t.seconds + 6 && g++ < 600) {
+      while (sc.i < sc.notes.length && sc.t0 + sc.notes[sc.i].t < t.seconds + LOOK && g++ < 600) {
         const n = sc.notes[sc.i++];
         /* 書かれたリズムは動かさない。両手のわずかなずれと強弱の揺れだけ足す */
         const j = c.rubato;
         const at = Math.max(0.05, sc.t0 + n.t
           + (n.hand === "L" ? -0.013 : 0.010) * j + rnd(-0.009, 0.009) * j);
         const vel = clamp(n.vel * (1 + rnd(-0.09, 0.09) * j), 0.05, 0.92);
-        t.schedule((time) => {
+        if (pre) send(at, n.midi, Math.max(0.08, n.dur), vel);
+        else t.schedule((time) => {
           const samp = sampRef.current; if (!samp) return;
           try { samp.triggerAttackRelease(midiName(n.midi), Math.max(0.08, n.dur), time, clamp(vel, 0.04, 0.95)); }
           catch (e) {}
@@ -1405,11 +1499,12 @@ export default function SatieInfinity() {
         sc.t0 += sc.dur + 2.4; sc.i = 0; sc.pass++;
         labelsRef.current.push(scoreLabel(sc));
       }
+      if (pre) flushPre(t.seconds + LOOK);
       return;
     }
 
     let guard = 0;
-    while (cursorRef.current < t.seconds + 6 && guard++ < 8) {
+    while (cursorRef.current < t.seconds + LOOK && guard++ < 8) {
       const bl = blendRef.current;
       if (bl) {
         /* 本物と生成を交互に。区間が尽きたら入れ替える */
@@ -1438,7 +1533,8 @@ export default function SatieInfinity() {
               + (n.hand === "L" ? -0.013 : 0.010) * j + rnd(-0.009, 0.009) * j;
             const dur = n.dur * rate;
             const vel = clamp(n.vel * (1 + rnd(-0.09, 0.09) * j), 0.05, 0.92);
-            t.schedule((time) => {
+            if (pre) send(Math.max(0.05, at), n.midi, Math.max(0.08, dur), vel);
+            else t.schedule((time) => {
               const samp = sampRef.current; if (!samp) return;
               try { samp.triggerAttackRelease(midiName(n.midi), Math.max(0.08, dur), time, clamp(vel, 0.04, 0.95)); }
               catch (e) {}
@@ -1474,7 +1570,8 @@ export default function SatieInfinity() {
       const ph = ENGINES[m.cur].fn(m);
       humanize(ph, c.rubato, cadence, steady);
       const start = cursorRef.current;
-      t.schedule((time) => {
+      if (pre) ph.notes.forEach((n) => send(start + n.off, n.midi, Math.max(0.1, n.dur), n.vel));
+      else t.schedule((time) => {
         /* 発音の瞬間に参照する。読み込み完了で音源が差し替わっても追随させるため */
         const samp = sampRef.current;
         if (!samp) return;
@@ -1540,7 +1637,8 @@ export default function SatieInfinity() {
         }
       }
     }
-  }, []);
+    if (pre) flushPre(cursorRef.current);
+  }, [flushPre]);
 
   /* 鳴っている時刻に追いついた表示だけを採る */
   const syncInfo = useCallback((now) => {
@@ -2066,11 +2164,14 @@ export default function SatieInfinity() {
     await build();
     const t = T();
     t.stop(); t.cancel(); t.seconds = 0;
-    cursorRef.current = 0.6; recRef.current = []; midiRef.current = [];
+    resetPre();
+    /* 先回し合成では最初のひとまとまりを作る時間が要るので、頭を少し空ける */
+    const lead = preOn() ? 0.8 : 0;
+    cursorRef.current = 0.6 + lead; recRef.current = []; midiRef.current = [];
     labelsRef.current = []; shownRef.current = null; barsRef.current = [];
     mus.current.phraseCount = 0; mus.current.vexStage = 0; mus.current.ogiveStage = 0; mus.current.ogive = null;
     const sc = scoreRef.current;
-    if (sc) { sc.i = 0; sc.t0 = 0.8; sc.pass = 1; labelsRef.current.push(scoreLabel(sc)); }
+    if (sc) { sc.i = 0; sc.t0 = 0.8 + lead; sc.pass = 1; labelsRef.current.push(scoreLabel(sc)); }
     t.scheduleRepeat(() => tick(), 0.25, 0);
     t.scheduleRepeat(() => evaluate(), 2.5, 2);
     t.start();
@@ -2081,6 +2182,7 @@ export default function SatieInfinity() {
   const stop = () => {
     waitRef.current = false; setRecWait(0);
     const t = T(); t.cancel(); t.stop();
+    resetPre();
     try { sampRef.current && sampRef.current.releaseAll && sampRef.current.releaseAll(); } catch (e) {}
     setRunning(false);
   };
@@ -2163,6 +2265,7 @@ export default function SatieInfinity() {
       window.removeEventListener("orientationchange", onSize);
       cancelAnimationFrame(rafRef.current);
       loadGenRef.current++;            /* 進行中の読み込みを孤児にする */
+      preRef.current.gen++; preRef.current.live.clear();
       try { const t = T(); t.cancel(); t.stop(); } catch (e) {}
       try { sampRef.current && sampRef.current.dispose && sampRef.current.dispose(); } catch (e) {}
       sampRef.current = null; salamanderRef.current = null;
