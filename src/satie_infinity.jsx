@@ -1230,6 +1230,7 @@ export default function SatieInfinity() {
     live: new Set(), chunks: 0, late: 0, ms: 0, sec: 0 });
   const inRef = useRef(null);
   const [diag, setDiag] = useState("");
+  const [diagOn, setDiagOn] = useState(false);
   const fitRef = useRef(() => {});
   const [gfx, setGfx] = useState(PERF.lite && FPS_PREF !== "60" ? 1 : 0);
   const notationRef = useRef(notation);
@@ -2601,14 +2602,18 @@ export default function SatieInfinity() {
                 title="描画の速さ。音が途切れるなら30fpsに">
                 描画 {gfx > 0 ? "30fps" : "60fps"}
               </button>
+              <button style={S.btn(diagOn)} onClick={() => setDiagOn((v) => !v)}
+                title="音声と描画の状態を表示する">
+                診断
+              </button>
             </div>
             <div style={{ ...S.lab, marginTop: 9, textTransform: "none", letterSpacing: "0.06em", lineHeight: 1.7 }}>
               {PERF.lite ? "軽量モード：音切れを防ぐため音声バッファを大きく取っている。" : "標準モード。音が割れる・途切れる端末では軽量モードに。"}
             </div>
-            {diag && (
+            {diagOn && (
               <div style={{ ...S.lab, marginTop: 6, textTransform: "none", letterSpacing: "0.04em", lineHeight: 1.7,
                 color: C.gold, opacity: 0.85 }}>
-                診断：{diag}
+                診断：{diag || "「はじめる」を押すと出ます"}
               </div>
             )}
           </div>
