@@ -315,7 +315,7 @@
 
   <div id="foot"><span>{応用|おうよう}{音声|おんせい}{学団|がくだん}「{無限|むげん}{音楽|おんがく}{機関|きかん}」</span><div id="dots"></div></div>
   <div id="bar"></div>
-  <div id="gate"><h2>クリックして スタート</h2><p>F：全画面　スペース：一時停止　← →：前後へ</p></div>
+  <div id="gate"><h2>クリックして スタート</h2><p>全画面で はじまります</p><p>F：全画面の切り替え　スペース：一時停止　← →：前後へ</p></div>
   <div id="pause">とまっています（スペースで再開）</div>
 </div>
 
@@ -410,19 +410,22 @@
     bar.style.width = Math.min(100, (held / dur()) * 100) + "%";
     if (held >= dur()) show(cur + 1);
   };
+  const full = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); };
   /* 音を出すには、最初に一度だけ操作が要る（ブラウザの決まり）。
      ?auto=1 は、自動再生を許して起動した Chrome 用（start.command が付ける） */
   const go = () => { if (document.body.classList.contains("go")) return; document.body.classList.add("go"); show(0); requestAnimationFrame(loop); };
-  document.getElementById("gate").addEventListener("click", go);
+  /* 最初のクリックで、そのまま全画面にする */
+  document.getElementById("gate").addEventListener("click", () => { if (!document.fullscreenElement) full(); go(); });
   if (Q.get("auto") === "1") go();
 
-  const full = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); };
   addEventListener("keydown", (e) => {
-    if (!document.body.classList.contains("go")) { if (e.key === "f" || e.key === "F") full(); else go(); return; }
-    if (e.key === "ArrowRight" || e.key === "PageDown") show(cur + 1);
-    else if (e.key === "ArrowLeft" || e.key === "PageUp") show(cur - 1);
-    else if (e.key === " ") { paused = !paused; document.body.classList.toggle("paused", paused); e.preventDefault(); }
-    else if (e.key === "f" || e.key === "F") full();
+    /* 日本語入力が入っていると e.key は文字にならないので、キーの位置（code）でも見る */
+    const isF = e.code === "KeyF" || e.key === "f" || e.key === "F";
+    if (!document.body.classList.contains("go")) { if (!document.fullscreenElement) full(); if (!isF) go(); return; }
+    if (e.code === "ArrowRight" || e.key === "PageDown") show(cur + 1);
+    else if (e.code === "ArrowLeft" || e.key === "PageUp") show(cur - 1);
+    else if (e.code === "Space" || e.key === " ") { paused = !paused; document.body.classList.toggle("paused", paused); e.preventDefault(); }
+    else if (isF) full();
     else if (e.key === "Home") show(0);
   });
   addEventListener("dblclick", full);
