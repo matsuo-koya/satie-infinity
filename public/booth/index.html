@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>無限音楽機関 — 応用音声学団</title>
+<style>
+  :root {
+    --bg: #14112b; --ink: #fffdf5; --dim: #b9b4d6; --gold: #ffd24a;
+    --satie: #ffd24a; --bach: #6fe0a8; --emerson: #ff7a59; --slow: #6cc4ff; --card: #221d45;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #000; overflow: hidden; }
+  body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif;
+    color: var(--ink); cursor: none; }
+  body.mouse { cursor: default; }
+  /* 1920×1080 の版面を、画面に合わせて拡大縮小する */
+  #stage { position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px;
+    transform-origin: 0 0; background: var(--bg); overflow: hidden; }
+  .slide { position: absolute; inset: 0; padding: 84px 110px 120px; display: flex; flex-direction: column;
+    justify-content: center; opacity: 0; visibility: hidden; transition: opacity .9s ease, visibility 0s .9s; }
+  .slide.on { opacity: 1; visibility: visible; transition: opacity .9s ease; }
+  .slide.c { align-items: center; text-align: center; }
+  /* 中身は順番にふわっと出る */
+  .slide > * { opacity: 0; transform: translateY(34px); }
+  .slide.on > * { animation: up .8s cubic-bezier(.2,.7,.2,1) forwards; }
+  .slide.on > *:nth-child(1) { animation-delay: .25s; }
+  .slide.on > *:nth-child(2) { animation-delay: .9s; }
+  .slide.on > *:nth-child(3) { animation-delay: 1.7s; }
+  .slide.on > *:nth-child(4) { animation-delay: 2.6s; }
+  .slide.on > *:nth-child(5) { animation-delay: 3.5s; }
+  @keyframes up { to { opacity: 1; transform: none; } }
+
+  ruby { ruby-position: over; }
+  rt { font-size: .36em; font-weight: 600; color: var(--dim); letter-spacing: .02em; }
+  h1 { font-size: 150px; font-weight: 800; line-height: 1.35; letter-spacing: .04em; }
+  h2 { font-size: 104px; font-weight: 800; line-height: 1.5; letter-spacing: .03em; }
+  p, li { font-size: 70px; font-weight: 700; line-height: 1.75; }
+  .small { font-size: 52px; color: var(--dim); }
+  .hl { color: var(--gold); }
+  .tag { display: inline-block; font-size: 46px; font-weight: 800; padding: 10px 34px; border-radius: 999px;
+    color: var(--bg); background: var(--c, var(--gold)); margin-bottom: 26px; align-self: flex-start; }
+  .c .tag { align-self: center; }
+  .emoji { font-size: 190px; line-height: 1.15; font-family: "Apple Color Emoji", sans-serif; }
+  .s-satie { --c: var(--satie); } .s-bach { --c: var(--bach); } .s-emerson { --c: var(--emerson); } .s-slow { --c: var(--slow); }
+  .name { color: var(--c); }
+
+  /* 3つならべる */
+  .row { display: flex; gap: 44px; width: 100%; margin-top: 30px; }
+  .card { flex: 1; background: var(--card); border-radius: 40px; padding: 40px 34px 44px; text-align: center;
+    border-top: 14px solid var(--c, var(--gold)); }
+  .card .emoji { font-size: 130px; }
+  .card h3 { font-size: 62px; font-weight: 800; line-height: 1.6; color: var(--c, var(--gold)); }
+  .card p { font-size: 50px; line-height: 1.7; }
+  .card .num { font-size: 60px; font-weight: 800; width: 96px; height: 96px; line-height: 96px; border-radius: 50%;
+    background: var(--gold); color: var(--bg); margin: 0 auto 14px; }
+
+  .row.four { gap: 30px; } .row.four .card { padding: 30px 18px 34px; }
+  .row.four .card h3 { font-size: 54px; } .row.four .card p { font-size: 46px; }
+  .row.four .qr { width: 300px; height: 300px; }
+
+  /* 実演。左に本物のアプリ、右に解説 */
+  .slide.live { padding: 0; flex-direction: row; justify-content: flex-start; align-items: stretch; }
+  .slide.live > * { opacity: 1; transform: none; animation: none !important; }
+  .live .app { position: relative; flex: none; width: 1032px; height: 994px; background: #000; overflow: hidden; }
+  .live .app iframe { position: absolute; left: 0; top: 0; width: 860px; height: 828px; border: 0;
+    transform: scale(1.2); transform-origin: 0 0; pointer-events: none; }
+  .live .app::after { content: "じゅんびちゅう…"; position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; font-size: 60px; font-weight: 800; color: var(--dim); background: var(--bg); transition: opacity .8s; }
+  .live .app.ready::after { opacity: 0; }
+  .live .side { flex: 1; padding: 70px 60px 110px 64px; display: flex; flex-direction: column; border-left: 10px solid var(--c); }
+  .live .tag { font-size: 44px; margin-bottom: 18px; }
+  .live .now { font-size: 54px; font-weight: 800; color: var(--c); animation: beat 1.6s ease-in-out infinite; }
+  @keyframes beat { 50% { opacity: .45; } }
+  .live .caps { position: relative; flex: 1; margin-top: 30px; }
+  .live .caps p { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); font-size: 68px;
+    line-height: 1.85; opacity: 0; transition: opacity .9s; }
+  .live .caps p.on { opacity: 1; }
+  .live .hint { font-size: 40px; font-weight: 700; color: var(--dim); }
+
+  /* はじめの画面 */
+  #gate { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; align-items: center;
+    justify-content: center; z-index: 9; cursor: pointer; }
+  #gate h2 { color: var(--gold); } #gate p { color: var(--dim); font-size: 48px; margin-top: 30px; }
+  body.go #gate { display: none; }
+
+  /* 作曲家の紹介 */
+  .who { display: flex; align-items: center; gap: 70px; width: 100%; }
+  .who .emoji { flex: none; font-size: 300px; }
+  .who h2 { font-size: 110px; }
+  .who p { font-size: 64px; }
+  ul.pts { list-style: none; margin-top: 18px; }
+  ul.pts li { padding-left: 1.5em; text-indent: -1.5em; font-size: 66px; line-height: 1.8; }
+  ul.pts li::before { content: "●"; color: var(--c, var(--gold)); margin-right: .5em; font-size: .7em; vertical-align: .15em; }
+
+  /* ∞ */
+  .inf { width: 760px; height: 360px; }
+  .inf path { fill: none; stroke: var(--gold); stroke-width: 34; stroke-linecap: round;
+    stroke-dasharray: 260 1740; animation: run 4s linear infinite; }
+  .inf path.base { stroke: #3a3470; stroke-dasharray: none; animation: none; }
+  @keyframes run { to { stroke-dashoffset: -2000; } }
+
+  /* 鍵盤 */
+  .keys { display: flex; gap: 8px; margin-top: 40px; }
+  .keys i { width: 74px; height: 190px; border-radius: 0 0 16px 16px; background: #fffdf5; transition: background .25s, transform .25s; }
+  .keys i.hit { background: var(--gold); transform: translateY(12px); }
+
+  /* QR */
+  .qr { background: #fff; border-radius: 24px; padding: 18px; width: 330px; height: 330px; margin: 0 auto 18px; }
+  .qr svg { width: 100%; height: 100%; display: block; }
+
+  /* 下の進みぐあい */
+  #foot { position: absolute; left: 0; right: 0; bottom: 0; height: 86px; padding: 0 110px; display: flex;
+    align-items: center; justify-content: space-between; font-size: 34px; font-weight: 700; color: var(--dim); }
+  #bar { position: absolute; left: 0; bottom: 0; height: 12px; background: var(--gold); width: 0; }
+  #dots { display: flex; gap: 12px; }
+  #dots b { width: 16px; height: 16px; border-radius: 50%; background: #3a3470; }
+  #dots b.on { background: var(--gold); }
+  #pause { position: absolute; right: 40px; top: 30px; font-size: 34px; font-weight: 800; color: var(--bg);
+    background: var(--gold); padding: 8px 26px; border-radius: 999px; display: none; }
+  body.paused #pause { display: block; }
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <section class="slide c" data-sec="9">
+    <div class="emoji">🎹</div>
+    <h1><span class="hl">{無限|むげん}{音楽|おんがく}{機関|きかん}</span></h1>
+    <p>おわらない{音楽|おんがく}を つくる きかい</p>
+    <p class="small">{応用|おうよう}{音声|おんせい}{学団|がくだん}</p>
+  </section>
+
+  <section class="slide c" data-sec="9">
+    <div class="emoji">🤔</div>
+    <h2>この ブースの {音楽|おんがく}、</h2>
+    <h2><span class="hl">だれが ひいていると おもう？</span></h2>
+  </section>
+
+  <section class="slide c" data-sec="12">
+    <div class="emoji">💻</div>
+    <h2>こたえは <span class="hl">コンピュータ</span>！</h2>
+    <p>いま、この{場|ば}で {曲|きょく}を つくりながら ひいています。</p>
+    <p class="small">{録音|ろくおん}では ありません。おなじ{曲|きょく}は、もう{二度|にど}と ながれません。</p>
+  </section>
+
+  <section class="slide" data-sec="16">
+    <h2>どうやって つくるの？</h2>
+    <div class="row">
+      <div class="card"><div class="num">1</div><div class="emoji">📖</div>
+        <p>{音楽家|おんがくか}の<br><span class="hl">「くせ」</span>を<br>ルールにする</p></div>
+      <div class="card"><div class="num">2</div><div class="emoji">🎲</div>
+        <p>サイコロのように<br><span class="hl">つぎの{音|おと}</span>を<br>えらぶ</p></div>
+      <div class="card"><div class="num">3</div><div class="emoji">🔁</div>
+        <p>それを<br><span class="hl">ずっと</span><br>くりかえす</p></div>
+    </div>
+  </section>
+
+  <section class="slide c" data-sec="12">
+    <svg class="inf" viewBox="0 0 760 360"><path class="base" d="M380 180 C300 60 60 40 60 180 C60 320 300 300 380 180 C460 60 700 40 700 180 C700 320 460 300 380 180 Z"/><path d="M380 180 C300 60 60 40 60 180 C60 320 300 300 380 180 C460 60 700 40 700 180 C700 320 460 300 380 180 Z"/></svg>
+    <h2>「{無限|むげん}」は <span class="hl">おわりが ない</span> こと</h2>
+    <p>{一日|いちにち}じゅう きいても、ずっと あたらしい{曲|きょく}。</p>
+  </section>
+
+  <section class="slide c" data-sec="12">
+    <h2>きかいは <span class="hl">4つ</span> あります</h2>
+    <div class="row four">
+      <div class="card s-satie"><div class="emoji">🌙</div><h3>サティ</h3><p>しずかな<br>ピアノ</p></div>
+      <div class="card s-bach"><div class="emoji">⛪</div><h3>バッハ</h3><p>きっちり<br>うつくしい</p></div>
+      <div class="card s-slow"><div class="emoji">🎸</div><h3>スローハンド</h3><p>なきの<br>ギター</p></div>
+      <div class="card s-emerson"><div class="emoji">🔥</div><h3>エマーソン</h3><p>はげしい<br>ロック</p></div>
+    </div>
+    <p class="small">これから じゅんばんに えんそうします</p>
+  </section>
+
+  <!-- サティ（解説のみ） -->
+  <section class="slide s-satie" data-sec="14">
+    <span class="tag">{無限|むげん}サティ{機関|きかん}</span>
+    <div class="who"><div class="emoji">🌙</div><div>
+      <h2><span class="name">エリック・サティ</span></h2>
+      <p>フランスの{作曲家|さっきょくか}（1866〜1925）</p>
+      <p>しずかで ゆっくり、ふしぎな ピアノの{曲|きょく}を かきました。</p>
+    </div></div>
+  </section>
+
+  <section class="slide s-satie" data-sec="14">
+    <span class="tag">サティの ひみつ</span>
+    <h2>おなじ{曲|きょく}を <span class="name">840{回|かい}</span> くりかえす</h2>
+    <p>そんな{楽譜|がくふ}を かいた、ちょっと かわった{人|ひと}。</p>
+    <p class="small">「{家具|かぐ}のように、ただ そこにある{音楽|おんがく}」も かんがえました。</p>
+  </section>
+
+  <section class="slide s-satie" data-sec="16">
+    <span class="tag">{無限|むげん}サティ{機関|きかん}の みどころ</span>
+    <ul class="pts">
+      <li>{楽譜|がくふ}が、その{場|ば}で <span class="name">かかれていく</span></li>
+      <li>{音符|おんぷ}が ピアノの{鍵盤|けんばん}に <span class="name">おちてくる</span></li>
+      <li>ほんものの サティと まぜても、<span class="name">わからない</span> かも？</li>
+    </ul>
+    <div class="keys" id="keys"></div>
+  </section>
+
+  <!-- バッハ -->
+  <section class="slide s-bach" data-sec="14">
+    <span class="tag">つぎの えんそう ▶ {無限|むげん}バッハ{機関|きかん}</span>
+    <div class="who"><div class="emoji">⛪</div><div>
+      <h2><span class="name">J. S. バッハ</span></h2>
+      <p>ドイツの{作曲家|さっきょくか}（1685〜1750）</p>
+      <p>しっかりした <span class="name">きまり</span>で、うつくしい{音楽|おんがく}を くみたてました。</p>
+    </div></div>
+  </section>
+
+  <section class="slide live s-bach" data-sec="80" data-app="https://matsuo-koya.github.io/bach-perpetuum/" data-start="機関始動">
+    <div class="app"></div>
+    <div class="side">
+      <span class="tag">{無限|むげん}バッハ{機関|きかん}</span>
+      <div class="now">♪ いま えんそう{中|ちゅう}</div>
+      <div class="caps">
+        <p>いま、コンピュータが <span class="name">{作曲|さっきょく}しながら</span> ひいています</p>
+        <p><span class="name">ひかる{鍵盤|けんばん}</span>を {見|み}てね。いま なっている{音|おと}です</p>
+        <p>パイプオルガンは、<span class="name">{手|て}と {足|あし}</span>で ひく{楽器|がっき}。いちばん{下|した}が {足|あし}の{鍵盤|けんばん}</p>
+        <p>{楽器|がっき}の{音|おと}も {録音|ろくおん}では なく、<span class="name">{計算|けいさん}で つくって</span>います</p>
+        <p>300{年|ねん}まえの <span class="name">{音楽|おんがく}の きまり</span>を、コンピュータに おしえました</p>
+        <p>きいている{間|あいだ}に、{曲|きょく}の ふんいきが <span class="name">かわっていく</span>よ</p>
+      </div>
+      <div class="hint">◀ ひだりが ほんものの きかい</div>
+    </div>
+  </section>
+
+  <!-- スローハンド -->
+  <section class="slide s-slow" data-sec="14">
+    <span class="tag">つぎの えんそう ▶ スローハンド{無限|むげん}</span>
+    <div class="who"><div class="emoji">🎸</div><div>
+      <h2><span class="name">エリック・クラプトン</span></h2>
+      <p>イギリスの ギタリスト（1945〜）</p>
+      <p><span class="name">ブルース</span>という{音楽|おんがく}の {名人|めいじん}。あだなは「スローハンド」。</p>
+    </div></div>
+  </section>
+
+  <section class="slide live s-slow" data-sec="80" data-app="https://matsuo-koya.github.io/slowhand-infinity/" data-start="セッション開始">
+    <div class="app"></div>
+    <div class="side">
+      <span class="tag">スローハンド{無限|むげん}</span>
+      <div class="now">♪ いま えんそう{中|ちゅう}</div>
+      <div class="caps">
+        <p>エレキギターの <span class="name">ソロ</span>を、コンピュータが その{場|ば}で かんがえています</p>
+        <p>よこの{線|せん}は ギターの <span class="name">6{本|ぽん}の げん</span>。ひかる{丸|まる}が {指|ゆび}の ばしょ</p>
+        <p>{音|おと}を「キュイーン」と もちあげるのは <span class="name">チョーキング</span>という わざ</p>
+        <p>ピアノ・ベース・ドラムも、ギターを <span class="name">ききながら</span> あわせています</p>
+        <p><span class="name">12{小節|しょうせつ}</span>で ひとまわり。ブルースの きまりです</p>
+        <p>ENERGY が {上|あ}がると、だんだん <span class="name">もりあがる</span>よ</p>
+      </div>
+      <div class="hint">◀ ひだりが ほんものの きかい</div>
+    </div>
+  </section>
+
+  <!-- エマーソン -->
+  <section class="slide s-emerson" data-sec="14">
+    <span class="tag">つぎの えんそう ▶ {無限|むげん}エマーソン{機関|きかん}</span>
+    <div class="who"><div class="emoji">🔥</div><div>
+      <h2><span class="name">キース・エマーソン</span></h2>
+      <p>イギリスの キーボード{奏者|そうしゃ}（1944〜2016）</p>
+      <p>シンセサイザーと オルガンを、ものすごい はやさで ひきました。</p>
+    </div></div>
+  </section>
+
+  <section class="slide live s-emerson" data-sec="80" data-app="https://matsuo-koya.github.io/emerson-moog-infinity/" data-start="START">
+    <div class="app"></div>
+    <div class="side">
+      <span class="tag">{無限|むげん}エマーソン{機関|きかん}</span>
+      <div class="now">♪ いま えんそう{中|ちゅう}</div>
+      <div class="caps">
+        <p><span class="name">シンセサイザー</span>の はやびきを、コンピュータが その{場|ば}で つくっています</p>
+        <p>なみの ような{線|せん}は、<span class="name">{音|おと}の かたち</span>です</p>
+        <p>オレンジと みどりの{光|ひかり}は、いっしょに なっている <span class="name">2つの{音|おと}</span></p>
+        <p>FURY の めもりが ふえると、どんどん <span class="name">はげしく なる</span> 🔥</p>
+        <p>ベースと ドラムも、<span class="name">ぜんぶ コンピュータ</span>が えんそう 🥁</p>
+        <p>とちゅうで {楽器|がっき}を <span class="name">オルガンに もちかえる</span>ことも</p>
+      </div>
+      <div class="hint">◀ ひだりが ほんものの きかい</div>
+    </div>
+  </section>
+
+  <section class="slide c" data-sec="14">
+    <h2>ルールが ちがうと、{音楽|おんがく}も ちがう</h2>
+    <div class="row four">
+      <div class="card s-satie"><div class="emoji">🌙</div><h3>サティ</h3><p>ゆっくり<br>しずか</p></div>
+      <div class="card s-bach"><div class="emoji">⛪</div><h3>バッハ</h3><p>きっちり<br>かさなる</p></div>
+      <div class="card s-slow"><div class="emoji">🎸</div><h3>スローハンド</h3><p>うたうように<br>なく</p></div>
+      <div class="card s-emerson"><div class="emoji">🔥</div><h3>エマーソン</h3><p>はやい<br>はげしい</p></div>
+    </div>
+  </section>
+
+  <section class="slide c" data-sec="14">
+    <div class="emoji">🤝</div>
+    <h2><span class="hl">{人|ひと}と AI</span> が いっしょに つくりました</h2>
+    <p>「こんな{音楽|おんがく}に したい」と {人|ひと}が つたえて、</p>
+    <p>AIが プログラムを かきました。</p>
+  </section>
+
+  <section class="slide c" data-sec="16">
+    <h2>おうちでも きけます</h2>
+    <div class="row four">
+      <div class="card s-satie"><div class="qr"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" shape-rendering="crispEdges"><path fill="#ffffff" d="M0 0h41v41H0z"/><path stroke="#000000" d="M4 4.5h7m2 0h2m7 0h3m2 0h1m2 0h7M4 5.5h1m5 0h1m4 0h1m3 0h2m1 0h1m1 0h1m1 0h1m3 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h3m1 0h1m1 0h1m1 0h1m2 0h4m3 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m1 0h3m1 0h1m5 0h1m2 0h1m2 0h1m1 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h1m2 0h1m1 0h5m2 0h1m2 0h2m1 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m1 0h7m3 0h2m2 0h1m3 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M12 11.5h1m3 0h1m1 0h1m1 0h1m2 0h4m1 0h1M4 12.5h1m1 0h5m2 0h1m2 0h3m2 0h1m1 0h1m3 0h1m2 0h5M4 13.5h1m1 0h1m2 0h1m1 0h1m2 0h5m1 0h2m1 0h2m2 0h1m2 0h2m1 0h2m1 0h1M6 14.5h3m1 0h1m1 0h2m3 0h5m4 0h1m2 0h1m2 0h1m1 0h2M4 15.5h3m1 0h1m3 0h1m1 0h1m2 0h1m1 0h1m1 0h4m2 0h2m1 0h1m1 0h3M5 16.5h3m2 0h2m2 0h2m2 0h1m1 0h1m2 0h4m2 0h1m1 0h3m1 0h1M5 17.5h1m3 0h1m1 0h1m1 0h1m1 0h1m3 0h1m2 0h1m4 0h1m2 0h1m4 0h2M4 18.5h1m1 0h1m1 0h1m1 0h1m2 0h2m3 0h3m3 0h3m1 0h8M4 19.5h1m1 0h1m6 0h4m2 0h1m2 0h1m2 0h2m2 0h2m1 0h3M4 20.5h2m3 0h4m3 0h1m1 0h2m1 0h1m4 0h1m2 0h1m1 0h2m3 0h1M5 21.5h1m1 0h3m1 0h1m1 0h2m1 0h3m1 0h1m1 0h2m1 0h1m1 0h1m2 0h2m1 0h4M4 22.5h3m1 0h3m2 0h1m2 0h1m2 0h1m2 0h1m1 0h2m2 0h1m1 0h3m1 0h2M6 23.5h1m4 0h1m3 0h2m1 0h1m1 0h1m4 0h2m2 0h1m1 0h5M5 24.5h1m1 0h1m2 0h1m1 0h2m1 0h4m3 0h1m2 0h1m3 0h1m1 0h3M4 25.5h6m6 0h1m2 0h3m2 0h1m1 0h2m2 0h1m2 0h2m1 0h1M4 26.5h1m2 0h1m1 0h2m6 0h1m4 0h2m5 0h2m2 0h3M4 27.5h1m2 0h2m3 0h3m2 0h2m1 0h1m1 0h5m1 0h2m1 0h2m1 0h2M4 28.5h1m3 0h1m1 0h1m2 0h1m2 0h2m3 0h1m1 0h1m2 0h7m2 0h2M12 29.5h2m4 0h1m2 0h1m1 0h2m2 0h2m3 0h1m1 0h1m1 0h1M4 30.5h7m2 0h2m1 0h1m2 0h1m1 0h1m2 0h1m1 0h3m1 0h1m1 0h1m1 0h2M4 31.5h1m5 0h1m1 0h1m3 0h3m2 0h2m4 0h2m3 0h5M4 32.5h1m1 0h3m1 0h1m1 0h6m1 0h2m2 0h4m1 0h6M4 33.5h1m1 0h3m1 0h1m1 0h6m1 0h1m2 0h1m4 0h3m2 0h2m2 0h1M4 34.5h1m1 0h3m1 0h1m1 0h2m1 0h6m3 0h1m1 0h1m1 0h1m1 0h2m1 0h2M4 35.5h1m5 0h1m2 0h1m4 0h2m5 0h2m2 0h2m1 0h3M4 36.5h7m1 0h2m1 0h1m1 0h1m1 0h1m1 0h1m2 0h1m1 0h3m1 0h2m3 0h1"/></svg>
+</div><h3>サティ</h3></div>
+      <div class="card s-bach"><div class="qr"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" shape-rendering="crispEdges"><path fill="#ffffff" d="M0 0h41v41H0z"/><path stroke="#000000" d="M4 4.5h7m1 0h3m1 0h3m1 0h3m3 0h1m3 0h7M4 5.5h1m5 0h1m1 0h2m1 0h1m1 0h2m1 0h1m1 0h2m1 0h2m3 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h1m1 0h1m2 0h2m5 0h2m4 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m2 0h3m2 0h3m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h3m1 0h2m1 0h2m7 0h1m1 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m3 0h1m2 0h7m1 0h1m1 0h1m2 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M13 11.5h2m1 0h2m1 0h2m5 0h1M4 12.5h1m2 0h6m2 0h1m2 0h1m1 0h2m4 0h2m1 0h1m2 0h1m1 0h3M5 13.5h1m1 0h2m2 0h1m1 0h2m2 0h3m1 0h1m1 0h1m1 0h3m4 0h3M6 14.5h1m1 0h1m1 0h2m1 0h1m3 0h1m1 0h2m3 0h1m1 0h2m2 0h1m1 0h5M4 15.5h3m1 0h2m1 0h2m4 0h1m2 0h1m1 0h5m1 0h1m2 0h1m2 0h3M4 16.5h1m1 0h12m3 0h1m3 0h1m1 0h2m1 0h1m4 0h2M4 17.5h1m1 0h1m6 0h2m3 0h1m3 0h4m1 0h1m1 0h1m1 0h1M4 18.5h2m3 0h2m1 0h1m1 0h3m2 0h1m3 0h3m4 0h2m2 0h1M4 19.5h2m8 0h2m1 0h2m1 0h1m1 0h1m1 0h1m4 0h1m2 0h1m1 0h1m1 0h1M5 20.5h4m1 0h1m4 0h1m1 0h3m4 0h1m1 0h2m1 0h5M5 21.5h2m2 0h1m3 0h1m1 0h1m3 0h1m1 0h3m2 0h1m3 0h1m1 0h1m1 0h1m1 0h1M4 22.5h1m3 0h4m1 0h3m1 0h7m1 0h4m1 0h2m1 0h2m1 0h1M9 23.5h1m3 0h8m2 0h2m1 0h1m3 0h1m1 0h3m1 0h1M8 24.5h1m1 0h5m1 0h2m2 0h1m1 0h2m1 0h2m6 0h1m1 0h1M4 25.5h1m1 0h2m1 0h1m6 0h3m2 0h1m3 0h1m1 0h1m1 0h1m1 0h3M4 26.5h1m1 0h1m1 0h1m1 0h1m3 0h1m6 0h4m2 0h1m1 0h1m4 0h3M4 27.5h1m2 0h1m1 0h1m1 0h1m1 0h3m3 0h1m1 0h4m2 0h1m1 0h1m1 0h2m1 0h2M4 28.5h3m2 0h2m2 0h1m3 0h2m1 0h1m3 0h1m2 0h6M12 29.5h1m4 0h3m1 0h1m3 0h1m1 0h2m3 0h1m1 0h2M4 30.5h7m1 0h3m2 0h5m1 0h2m2 0h2m1 0h1m1 0h1m1 0h1M4 31.5h1m5 0h1m1 0h4m1 0h1m1 0h4m1 0h5m3 0h3M4 32.5h1m1 0h3m1 0h1m1 0h2m2 0h6m1 0h1m1 0h8m3 0h1M4 33.5h1m1 0h3m1 0h1m1 0h1m1 0h1m5 0h3m2 0h2m1 0h2m1 0h1m1 0h2m1 0h1M4 34.5h1m1 0h3m1 0h1m2 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m3 0h3m1 0h6M4 35.5h1m5 0h1m2 0h1m1 0h4m4 0h2m1 0h2m2 0h7M4 36.5h7m1 0h10m1 0h2m2 0h3m1 0h2"/></svg>
+</div><h3>バッハ</h3></div>
+      <div class="card s-slow"><div class="qr"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" shape-rendering="crispEdges"><path fill="#ffffff" d="M0 0h41v41H0z"/><path stroke="#000000" d="M4 4.5h7m4 0h1m1 0h1m3 0h4m2 0h1m2 0h7M4 5.5h1m5 0h1m3 0h1m2 0h5m2 0h2m4 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h4m1 0h1m2 0h7m3 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m1 0h5m1 0h1m1 0h1m3 0h1m1 0h1m1 0h1m1 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h1m1 0h2m1 0h1m1 0h1m1 0h2m3 0h2m2 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m1 0h1m4 0h4m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M12 11.5h1m3 0h1m1 0h2m5 0h3M4 12.5h1m1 0h5m3 0h1m1 0h4m1 0h1m5 0h1m2 0h5M4 13.5h1m3 0h2m1 0h1m2 0h3m1 0h1m1 0h1m2 0h3m1 0h1m2 0h2m1 0h4M4 14.5h1m1 0h1m1 0h1m1 0h1m1 0h3m4 0h2m1 0h1m2 0h2m2 0h2m1 0h1m1 0h2M4 15.5h1m4 0h1m1 0h2m2 0h2m1 0h2m3 0h3m1 0h3m2 0h5M5 16.5h3m2 0h2m2 0h1m1 0h1m5 0h2m2 0h1m1 0h2m1 0h3m1 0h2M4 17.5h1m1 0h1m1 0h2m1 0h4m3 0h3m3 0h1m1 0h2m2 0h2m1 0h4M4 18.5h1m2 0h1m1 0h2m1 0h1m1 0h1m1 0h1m6 0h1m1 0h2m2 0h3m1 0h1m1 0h1M6 19.5h4m1 0h1m3 0h1m1 0h1m2 0h1m1 0h5m1 0h3m2 0h2M5 20.5h1m1 0h2m1 0h1m4 0h1m2 0h1m2 0h1m1 0h1m2 0h2m1 0h1m1 0h2m3 0h1M5 21.5h2m1 0h2m1 0h2m1 0h1m1 0h3m1 0h4m3 0h1m2 0h2m1 0h2m1 0h1M5 22.5h1m3 0h3m3 0h3m1 0h1m1 0h1m2 0h2m2 0h1m1 0h3m1 0h2M4 23.5h1m6 0h1m1 0h1m1 0h1m1 0h2m1 0h3m2 0h2m2 0h1m1 0h4M4 24.5h3m2 0h2m1 0h2m1 0h1m2 0h1m1 0h1m3 0h1m3 0h2m1 0h3m1 0h2M4 25.5h1m1 0h1m1 0h1m4 0h2m1 0h1m2 0h1m1 0h2m4 0h1m2 0h1m5 0h1M4 26.5h1m2 0h1m1 0h3m4 0h1m2 0h2m1 0h1m1 0h1m3 0h5m1 0h2M4 27.5h1m4 0h1m1 0h4m3 0h2m2 0h1m2 0h3m1 0h1m2 0h3M4 28.5h1m1 0h2m1 0h2m1 0h1m1 0h2m3 0h1m1 0h1m4 0h1m1 0h5M12 29.5h2m1 0h4m4 0h2m2 0h2m3 0h1m1 0h1m1 0h1M4 30.5h7m3 0h2m1 0h3m2 0h1m1 0h1m1 0h3m1 0h1m1 0h1m1 0h2M4 31.5h1m5 0h1m1 0h1m2 0h1m1 0h1m7 0h4m3 0h5M4 32.5h1m1 0h3m1 0h1m1 0h1m1 0h3m2 0h1m2 0h2m1 0h1m2 0h6M4 33.5h1m1 0h3m1 0h1m1 0h2m2 0h1m1 0h3m3 0h1m2 0h3m2 0h1m1 0h3M4 34.5h1m1 0h3m1 0h1m1 0h3m1 0h2m5 0h1m2 0h1m1 0h1m1 0h2m1 0h2M4 35.5h1m5 0h1m3 0h1m1 0h1m3 0h1m2 0h4m2 0h2m1 0h3M4 36.5h7m1 0h1m5 0h1m2 0h1m1 0h2m1 0h3m1 0h2m3 0h1"/></svg>
+</div><h3>スローハンド</h3></div>
+      <div class="card s-emerson"><div class="qr"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" shape-rendering="crispEdges"><path fill="#ffffff" d="M0 0h41v41H0z"/><path stroke="#000000" d="M4 4.5h7m3 0h1m2 0h1m3 0h4m2 0h1m2 0h7M4 5.5h1m5 0h1m4 0h1m1 0h5m2 0h1m1 0h1m3 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h2m1 0h3m2 0h6m4 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m1 0h2m2 0h1m1 0h1m1 0h1m5 0h1m1 0h1m1 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h1m4 0h1m1 0h1m1 0h2m4 0h1m2 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m1 0h3m1 0h5m1 0h1m1 0h1m1 0h1m3 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M12 11.5h2m1 0h2m1 0h2m3 0h4m1 0h1M4 12.5h1m1 0h5m3 0h6m1 0h1m1 0h1m3 0h1m2 0h5M4 13.5h1m2 0h1m1 0h1m2 0h1m1 0h1m1 0h1m3 0h1m2 0h3m1 0h1m2 0h2m1 0h4M4 14.5h2m4 0h2m3 0h2m2 0h2m1 0h1m3 0h1m2 0h2m1 0h1m1 0h2M4 15.5h1m1 0h2m5 0h4m1 0h2m3 0h3m1 0h3m2 0h4M4 16.5h1m2 0h1m2 0h1m4 0h2m5 0h2m2 0h1m1 0h2m1 0h3m1 0h1M4 17.5h2m1 0h1m4 0h1m1 0h1m1 0h1m1 0h3m2 0h1m3 0h1m2 0h1m3 0h3M5 18.5h3m1 0h2m1 0h1m2 0h2m1 0h1m5 0h3m2 0h2m4 0h1M4 19.5h1m4 0h1m3 0h3m2 0h1m1 0h1m1 0h1m2 0h2m2 0h2m1 0h3M4 20.5h2m1 0h10m4 0h1m1 0h1m2 0h2m1 0h1m1 0h3m2 0h1M4 21.5h3m1 0h1m8 0h2m1 0h4m3 0h1m2 0h2m1 0h2m1 0h1M5 22.5h1m1 0h5m5 0h1m1 0h1m1 0h1m2 0h2m2 0h5m1 0h2M5 23.5h1m2 0h2m3 0h2m1 0h1m3 0h3m2 0h2m2 0h7M4 24.5h2m1 0h2m1 0h2m2 0h2m1 0h1m2 0h1m3 0h1m1 0h1m1 0h2m1 0h3m1 0h2M4 25.5h1m1 0h3m2 0h2m1 0h6m1 0h4m2 0h2m1 0h2m2 0h1m1 0h1M4 26.5h1m1 0h1m1 0h3m1 0h1m1 0h2m2 0h3m1 0h1m6 0h5m1 0h1M4 27.5h1m1 0h4m4 0h1m2 0h1m1 0h1m2 0h1m1 0h4m1 0h1m2 0h3M4 28.5h1m3 0h3m1 0h1m3 0h4m1 0h1m4 0h1m1 0h5m2 0h1M12 29.5h3m2 0h1m5 0h2m2 0h2m3 0h1m1 0h1m1 0h1M4 30.5h7m2 0h1m2 0h2m1 0h1m2 0h1m1 0h1m1 0h3m1 0h1m1 0h1m1 0h2M4 31.5h1m5 0h1m1 0h1m1 0h1m2 0h1m7 0h1m1 0h2m3 0h4M4 32.5h1m1 0h3m1 0h1m1 0h2m1 0h1m3 0h1m2 0h3m1 0h1m1 0h6m1 0h1M4 33.5h1m1 0h3m1 0h1m1 0h1m3 0h5m2 0h2m2 0h3m2 0h2m1 0h2M4 34.5h1m1 0h3m1 0h1m1 0h7m5 0h1m1 0h1m1 0h1m1 0h2m1 0h1M4 35.5h1m5 0h1m2 0h2m2 0h1m2 0h1m4 0h2m2 0h2m1 0h3M4 36.5h7m1 0h2m1 0h1m2 0h1m2 0h1m1 0h2m1 0h6m3 0h1"/></svg>
+</div><h3>エマーソン</h3></div>
+    </div>
+    <p class="small">スマホの カメラで よみとってね（むりょう）</p>
+  </section>
+
+  <div id="foot"><span>{応用|おうよう}{音声|おんせい}{学団|がくだん}「{無限|むげん}{音楽|おんがく}{機関|きかん}」</span><div id="dots"></div></div>
+  <div id="bar"></div>
+  <div id="gate"><h2>クリックして スタート</h2><p>F：全画面　スペース：一時停止　← →：前後へ</p></div>
+  <div id="pause">とまっています（スペースで再開）</div>
+</div>
+
+<script>
+(() => {
+  /* {漢字|よみ} をルビにする */
+  const walk = (el) => {
+    for (const n of [...el.childNodes]) {
+      if (n.nodeType === 3 && n.nodeValue.includes("{")) {
+        const span = document.createElement("span");
+        span.innerHTML = n.nodeValue.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]))
+          .replace(/\{([^|{}]+)\|([^{}]+)\}/g, "<ruby>$1<rt>$2</rt></ruby>");
+        n.replaceWith(...span.childNodes);
+      } else if (n.nodeType === 1 && n.tagName !== "SCRIPT" && n.tagName !== "svg") walk(n);
+    }
+  };
+  walk(document.getElementById("stage"));
+
+  /* 画面に合わせる */
+  const stage = document.getElementById("stage");
+  const fit = () => {
+    const k = Math.min(innerWidth / 1920, innerHeight / 1080);
+    stage.style.transform = `scale(${k}) translate(-50%, -50%)`;
+  };
+  addEventListener("resize", fit); fit();
+
+  /* 鍵盤のかざり */
+  const keys = document.getElementById("keys");
+  for (let i = 0; i < 20; i++) keys.appendChild(document.createElement("i"));
+  setInterval(() => {
+    const k = keys.children[Math.floor(Math.random() * keys.children.length)];
+    k.classList.add("hit"); setTimeout(() => k.classList.remove("hit"), 700);
+  }, 420);
+
+  /* 自動送り。さいごまで行ったら最初にもどる */
+  const slides = [...document.querySelectorAll(".slide")];
+  const dots = document.getElementById("dots"), bar = document.getElementById("bar");
+  slides.forEach(() => dots.appendChild(document.createElement("b")));
+  let cur = -1, t0 = 0, held = 0, paused = false;
+  const Q = new URLSearchParams(location.search);
+  const liveSec = parseFloat(Q.get("live")) || 0;          /* ?live=120 で実演の長さ（秒）を変える */
+  const dur = () => {
+    const s = slides[cur];
+    return ((s.classList.contains("live") && liveSec) || parseFloat(s.dataset.sec) || 12) * 1000;
+  };
+
+  /* 実演。アプリを読み込み、開始ボタンを代わりに押す。
+     同じ matsuo-koya.github.io に置いてあるので、中のボタンに手が届く */
+  let liveTimers = [];
+  const stopLive = () => {
+    liveTimers.forEach(clearInterval); liveTimers = [];
+    document.querySelectorAll(".live .app").forEach((a) => { a.classList.remove("ready"); a.replaceChildren(); });
+    document.querySelectorAll(".live .caps p").forEach((p) => p.classList.remove("on"));
+  };
+  const startLive = (s) => {
+    const box = s.querySelector(".app"), label = s.dataset.start, mine = cur;
+    const f = document.createElement("iframe");
+    f.allow = "autoplay"; f.src = s.dataset.app;
+    box.appendChild(f);
+    let tries = 0, done = false;
+    const poke = setInterval(() => {
+      if (done || cur !== mine) return;
+      tries++;
+      try {
+        const d = f.contentDocument;
+        const btn = d && [...d.querySelectorAll("button")].find((b) => b.textContent.includes(label));
+        if (btn) { btn.click(); done = true; box.classList.add("ready"); return; }
+      } catch (e) { /* 別の場所から開いたときは中に入れない */ tries = 999; }
+      /* 始められなければ、黙って待たずに次へ進む */
+      if (tries > 50) { done = true; show(cur + 1); }
+    }, 500);
+    /* 解説を順に出す */
+    const caps = [...s.querySelectorAll(".caps p")];
+    let k = 0;
+    const turn = () => { caps.forEach((p, i) => p.classList.toggle("on", i === k % caps.length)); k++; };
+    turn();
+    liveTimers.push(poke, setInterval(() => { if (!paused) turn(); }, 11000));
+  };
+
+  const show = (i) => {
+    stopLive();
+    cur = (i + slides.length) % slides.length;
+    slides.forEach((s, k) => s.classList.toggle("on", k === cur));
+    [...dots.children].forEach((d, k) => d.classList.toggle("on", k === cur));
+    t0 = performance.now(); held = 0;
+    if (slides[cur].classList.contains("live")) startLive(slides[cur]);
+  };
+  const loop = (now) => {
+    requestAnimationFrame(loop);
+    if (paused) { t0 = now - held; return; }
+    held = now - t0;
+    bar.style.width = Math.min(100, (held / dur()) * 100) + "%";
+    if (held >= dur()) show(cur + 1);
+  };
+  /* 音を出すには、最初に一度だけ操作が要る（ブラウザの決まり）。
+     ?auto=1 は、自動再生を許して起動した Chrome 用（start.command が付ける） */
+  const go = () => { if (document.body.classList.contains("go")) return; document.body.classList.add("go"); show(0); requestAnimationFrame(loop); };
+  document.getElementById("gate").addEventListener("click", go);
+  if (Q.get("auto") === "1") go();
+
+  const full = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); };
+  addEventListener("keydown", (e) => {
+    if (!document.body.classList.contains("go")) { if (e.key === "f" || e.key === "F") full(); else go(); return; }
+    if (e.key === "ArrowRight" || e.key === "PageDown") show(cur + 1);
+    else if (e.key === "ArrowLeft" || e.key === "PageUp") show(cur - 1);
+    else if (e.key === " ") { paused = !paused; document.body.classList.toggle("paused", paused); e.preventDefault(); }
+    else if (e.key === "f" || e.key === "F") full();
+    else if (e.key === "Home") show(0);
+  });
+  addEventListener("dblclick", full);
+
+  /* マウスは うごかした ときだけ 出す */
+  let mt = 0;
+  addEventListener("mousemove", () => { document.body.classList.add("mouse"); clearTimeout(mt);
+    mt = setTimeout(() => document.body.classList.remove("mouse"), 2000); });
+
+  /* 画面を ねむらせない */
+  const hold = async () => { try { if (navigator.wakeLock && document.visibilityState === "visible") await navigator.wakeLock.request("screen"); } catch (e) {} };
+  hold(); document.addEventListener("visibilitychange", hold);
+})();
+</script>
+</body>
+</html>
